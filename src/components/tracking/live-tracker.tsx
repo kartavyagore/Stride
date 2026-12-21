@@ -597,7 +597,7 @@ export function LiveTracker({
         description: description.trim() || null,
         sportType: s.sportType,
         visibility,
-        pausedTimeSec: Math.round(s.accumulatedPausedMs / 1000),
+        pausedTimeSec: s.pausedTimeSec,
         wasInterrupted: s.interruptionEvents.length > 0,
         startedAt: new Date(s.startedAtMs).toISOString(),
         endedAt: new Date().toISOString(),
@@ -871,14 +871,23 @@ export function LiveTracker({
           </CardContent>
         </Card>
 
-        <Card className="border-border-strong bg-surface">
+        <Card className={`bg-surface ${store.status === "paused" ? "border-warning/60" : "border-border-strong"}`}>
           <CardContent className="p-4 text-center">
             <p className="text-[11px] font-medium uppercase tracking-widest text-muted-foreground">
-              Duration
+              {store.status === "paused" ? "Paused" : "Active Time"}
             </p>
-            <p className="metric-value mt-1 text-4xl font-bold text-white sm:text-5xl">
-              {formatDuration(store.elapsedTimeSec)}
+            <p
+              className={`metric-value mt-1 text-4xl font-bold sm:text-5xl ${
+                store.status === "paused" ? "text-warning" : "text-white"
+              }`}
+            >
+              {formatDuration(store.activeTimeSec)}
             </p>
+            {store.pausedTimeSec > 0 && (
+              <p className="mt-0.5 text-[10px] text-muted-foreground tabular-nums">
+                Elapsed {formatDuration(store.elapsedTimeSec)} · Paused {formatDuration(store.pausedTimeSec)}
+              </p>
+            )}
           </CardContent>
         </Card>
 

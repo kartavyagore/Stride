@@ -23,6 +23,8 @@ interface TrackingState {
   lastPoint: GpsPoint | null;
   distanceMeters: number;
   elapsedTimeSec: number;
+  activeTimeSec: number;
+  pausedTimeSec: number;
   movingTimeSec: number;
   currentPaceSecPerKm: number | null;
   avgPaceSecPerKm: number | null;
@@ -73,6 +75,8 @@ const initialState = {
   lastPoint: null as GpsPoint | null,
   distanceMeters: 0,
   elapsedTimeSec: 0,
+  activeTimeSec: 0,
+  pausedTimeSec: 0,
   movingTimeSec: 0,
   currentPaceSecPerKm: null as number | null,
   avgPaceSecPerKm: null as number | null,
@@ -112,9 +116,16 @@ export const useTrackingStore = create<TrackingState>((set, get) => ({
   pauseSession: (nowMs) => {
     const s = get();
     if (s.status !== "recording" && s.status !== "interrupted") return;
+    // Snapshot exact active time the moment Pause is tapped so timer freezes cleanly
+    const elapsed = s.startedAtMs ? Math.max(0, Math.floor((nowMs - s.startedAtMs) / 1000)) : s.elapsedTimeSec;
+    const totalPausedSec = Math.floor(s.accumulatedPausedMs / 1000);
+    const frozenActive = Math.max(0, elapsed - totalPausedSec);
     set({
       status: "paused",
       pauseStartedAtMs: nowMs,
+      elapsedTimeSec: elapsed,
+      activeTimeSec: frozenActive,
+      pausedTimeSec: totalPausedSec,
       currentSpeedMps: 0,
       currentPaceSecPerKm: null,
     });
@@ -124,9 +135,11 @@ export const useTrackingStore = create<TrackingState>((set, get) => ({
     const s = get();
     if (s.status !== "paused" && s.status !== "interrupted") return;
     const extraPaused = s.pauseStartedAtMs ? Math.max(0, nowMs - s.pauseStartedAtMs) : 0;
+    const nextAccumPaused = s.accumulatedPausedMs + extraPaused;
     set({
       status: "recording",
-      accumulatedPausedMs: s.accumulatedPausedMs + extraPaused,
+      accumulatedPausedMs: nextAccumPaused,
+      pausedTimeSec: Math.floor(nextAccumPaused / 1000),
       pauseStartedAtMs: null,
       currentSegmentIndex: s.currentSegmentIndex + 1,
       visibilityHiddenWarning: false,
@@ -217,15 +230,29 @@ export const useTrackingStore = create<TrackingState>((set, get) => ({
   tickClock: (nowMs) => {
     const s = get();
     if (!s.startedAtMs || s.status === "idle" || s.status === "finishing") return;
+
     const elapsed = Math.max(0, Math.floor((nowMs - s.startedAtMs) / 1000));
-    const currentPaused =
-      s.status === "paused" && s.pauseStartedAtMs
-        ? s.accumulatedPausedMs + (nowMs - s.pauseStartedAtMs)
-        : s.accumulatedPausedMs;
-    const activeSec = Math.max(0, elapsed - Math.floor(currentPaused / 1000));
+
+    // When paused, FREEZE activeTimeSec and movingTimeSec — only track pausedTimeSec!
+    if (s.status === "paused") {
+      const pausedMs =
+        s.pauseStartedAtMs !== null
+          ? s.accumulatedPausedMs + Math.max(0, nowMs - s.pauseStartedAtMs)
+          : s.accumulatedPausedMs;
+      set({
+        elapsedTimeSec: elapsed,
+        pausedTimeSec: Math.floor(pausedMs / 1000),
+      });
+      return;
+    }
+
+    const totalPausedSec = Math.floor(s.accumulatedPausedMs / 1000);
+    const activeSec = Math.max(0, elapsed - totalPausedSec);
     set({
       elapsedTimeSec: elapsed,
-      movingTimeSec: Math.max(s.movingTimeSec, s.status === "recording" ? activeSec : s.movingTimeSec),
+      activeTimeSec: activeSec,
+      pausedTimeSec: totalPausedSec,
+      movingTimeSec: Math.max(s.movingTimeSec, activeSec),
     });
   },
 
@@ -252,6 +279,8 @@ export const useTrackingStore = create<TrackingState>((set, get) => ({
       lastPoint: accepted[accepted.length - 1] ?? null,
       distanceMeters: metrics.distanceMeters,
       elapsedTimeSec: Math.max(0, Math.floor((Date.now() - snapshot.startedAtMs) / 1000)),
+      activeTimeSec: Math.max(0, snapshot.elapsedTimeSec - Math.floor(snapshot.accumulatedPausedMs / 1000)),
+      pausedTimeSec: Math.floor(snapshot.accumulatedPausedMs / 1000),
       movingTimeSec: metrics.movingTimeSec,
       avgPaceSecPerKm: metrics.avgPaceSecPerKm,
       currentPaceSecPerKm: null,

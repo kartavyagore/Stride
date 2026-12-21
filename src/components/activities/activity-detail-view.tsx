@@ -587,6 +587,188 @@ export function ActivityDetailView({
         </Card>
       )}
 
+      {/* Garmin / Strava-Grade In-Depth Telemetry & Sensor Diagnostics */}
+      <Card className="border-border-strong bg-surface/80">
+        <CardHeader className="pb-3">
+          <CardTitle className="font-display text-2xl uppercase">
+            In-Depth Telemetry &amp; Signal Diagnostics
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-5">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 text-xs">
+            {[
+              { label: "Moving Time", value: formatDuration(activity.movingTimeSec), tag: "Calculated" },
+              { label: "Elapsed Time", value: formatDuration(activity.elapsedTimeSec), tag: "Wall clock" },
+              { label: "Paused Time", value: formatDuration(activity.pausedTimeSec), tag: "Stopped" },
+              {
+                label: "Best Pace",
+                value: activity.bestPaceSecPerKm ? `${formatPace(activity.bestPaceSecPerKm, unit)}/${unit}` : "—",
+                tag: "200m+ window",
+              },
+              {
+                label: "Max Speed",
+                value: activity.maxSpeedMps > 0 ? formatSpeed(activity.maxSpeedMps, unit) : "—",
+                tag: "Filtered peak",
+              },
+              {
+                label: "Elevation Loss",
+                value: formatElevation(activity.elevationLossM, unit),
+                tag: activity.minAltitudeM !== null ? "Hysteresis" : "Unavailable",
+              },
+              {
+                label: "Altitude Range",
+                value:
+                  activity.minAltitudeM !== null && activity.maxAltitudeM !== null
+                    ? `${Math.round(activity.minAltitudeM)}–${Math.round(activity.maxAltitudeM)} m`
+                    : "—",
+                tag: "Measured",
+              },
+              {
+                label: "Avg / Max HR",
+                value:
+                  activity.avgHeartRate
+                    ? `${activity.avgHeartRate} / ${activity.maxHeartRate ?? activity.avgHeartRate} bpm`
+                    : "—",
+                tag: activity.avgHeartRate ? "Measured" : "No HR sensor",
+              },
+              {
+                label: "Aerobic Efficiency",
+                value: activity.aerobicEfficiency ? `${activity.aerobicEfficiency} m/min/bpm` : "—",
+                tag: activity.aerobicEfficiency ? "Pace÷HR" : "Needs HR",
+              },
+              {
+                label: "Raw / Filtered Pts",
+                value: `${activity.pointCount} / ${activity.filteredPointCount}`,
+                tag: activity.pointCount > 0 ? `${Math.round(((activity.pointCount - activity.filteredPointCount) / activity.pointCount) * 100)}% accepted` : "Empty",
+              },
+              {
+                label: "GPS Quality Score",
+                value: activity.gpsQualityScore !== null ? `${activity.gpsQualityScore} / 100` : "—",
+                tag: "Signal health",
+              },
+              {
+                label: "Recording Source",
+                value: activity.source.replace(/_/g, " ").toUpperCase(),
+                tag: activity.status.toUpperCase(),
+              },
+            ].map((stat) => (
+              <div
+                key={stat.label}
+                className="rounded-xl border border-border bg-card/80 p-3"
+              >
+                <p className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                  {stat.label}
+                </p>
+                <p className="metric-value mt-1 text-xl font-bold text-white tabular-nums">
+                  {stat.value}
+                </p>
+                <p className="mt-0.5 text-[10px] text-muted-foreground">{stat.tag}</p>
+              </div>
+            ))}
+          </div>
+
+          {isOwner && activity.points.length > 0 && (() => {
+            const accuracies = activity.points
+              .map((p) => p.accuracyM)
+              .filter((v): v is number => v !== null && Number.isFinite(v));
+            const avgAcc = accuracies.length
+              ? (accuracies.reduce((s, v) => s + v, 0) / accuracies.length).toFixed(1)
+              : null;
+            const minAcc = accuracies.length ? Math.min(...accuracies).toFixed(1) : null;
+            const maxAcc = accuracies.length ? Math.max(...accuracies).toFixed(1) : null;
+            const altCount = activity.points.filter((p) => p.altitudeM !== null).length;
+            const hrCount = activity.points.filter((p) => p.heartRate !== null).length;
+            const reasonCounts = new Map<string, number>();
+            for (const pt of activity.points) {
+              if (pt.isFilteredOut && pt.filterReason) {
+                reasonCounts.set(pt.filterReason, (reasonCounts.get(pt.filterReason) ?? 0) + 1);
+              }
+            }
+            const firstPt = activity.points.find((p) => !p.isFilteredOut) ?? activity.points[0];
+            const lastPt =
+              [...activity.points].reverse().find((p) => !p.isFilteredOut) ??
+              activity.points[activity.points.length - 1];
+
+            return (
+              <div className="space-y-3 border-t border-border pt-4 text-xs">
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="rounded-xl border border-border bg-card/60 p-3">
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                      Horizontal Accuracy (±m)
+                    </p>
+                    <p className="mt-1 font-semibold text-white tabular-nums">
+                      {avgAcc ? `Avg ±${avgAcc}m (min ${minAcc}m · max ${maxAcc}m)` : "Not reported by source"}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-border bg-card/60 p-3">
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                      Sensor Coverage
+                    </p>
+                    <p className="mt-1 font-semibold text-white tabular-nums">
+                      Altitude {Math.round((altCount / activity.points.length) * 100)}% · HR{" "}
+                      {Math.round((hrCount / activity.points.length) * 100)}%
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-border bg-card/60 p-3">
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                      Start → End Fix (Owner Only)
+                    </p>
+                    <p className="mt-1 truncate font-mono text-[11px] text-white">
+                      {firstPt.lat.toFixed(5)},{firstPt.lng.toFixed(5)} → {lastPt.lat.toFixed(5)},
+                      {lastPt.lng.toFixed(5)}
+                    </p>
+                  </div>
+                </div>
+
+                {reasonCounts.size > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] text-muted-foreground">Filtered reasons:</span>
+                    {Array.from(reasonCounts.entries()).map(([reason, count]) => (
+                      <Badge key={reason} variant="warning" className="text-[10px]">
+                        {reason.replace(/_/g, " ")}: {count}
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {activity.splits.length >= 2 && (
+            <div className="border-t border-border pt-4">
+              <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                Split Pace Comparison (min/{unit})
+              </p>
+              <div className="h-48 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    data={activity.splits.map((s) => ({
+                      split: `KM ${s.splitNumber}`,
+                      paceMin: s.avgPaceSecPerKm
+                        ? Number(((s.avgPaceSecPerKm * (unit === "mi" ? 1.609344 : 1)) / 60).toFixed(2))
+                        : 0,
+                    }))}
+                  >
+                    <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
+                    <XAxis dataKey="split" stroke="#64748B" fontSize={11} />
+                    <YAxis stroke="#64748B" fontSize={11} />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: "#141D2F",
+                        border: "1px solid rgba(255,255,255,0.12)",
+                        borderRadius: "10px",
+                        fontSize: "12px",
+                      }}
+                    />
+                    <Bar dataKey="paceMin" name={`Pace (min/${unit})`} fill="#10B981" radius={[6, 6, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
       {/* Likes & Comments */}
       <Card>
         <CardHeader className="flex flex-row items-center justify-between pb-3">

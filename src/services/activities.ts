@@ -177,20 +177,48 @@ export async function getActivityDetail(
   const supabase = await createSupabaseServerClient();
   if (!supabase) return null;
 
+  // Validate UUID syntax before querying Postgres
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(activityId)) {
+    return null;
+  }
+
+  // Fetch activity row alone first so an embedded join/FK cache mismatch can NEVER cause a false 404
   const { data: row, error } = await supabase
     .from("activities")
-    .select(
-      "*, profiles(id, username, display_name, avatar_url, privacy_zone_meters)"
-    )
+    .select("*")
     .eq("id", activityId)
     .maybeSingle();
 
-  if (error || !row) return null;
+  if (error) {
+    console.error("[getActivityDetail] activities query failed:", error.message, activityId);
+    return null;
+  }
+  if (!row) return null;
 
   const summary = mapActivityRow(row as Record<string, unknown>);
   const isOwner = summary.userId === viewerUserId;
-  const profileRaw = (row as Record<string, unknown>).profiles as Record<string, unknown> | null;
-  const privacyZoneMeters = Number(profileRaw?.privacy_zone_meters ?? 200);
+
+  // Fetch owner profile independently (with safe fallback)
+  let privacyZoneMeters = 200;
+  try {
+    const { data: profileRow } = await supabase
+      .from("profiles")
+      .select("id, username, display_name, avatar_url, privacy_zone_meters")
+      .eq("id", summary.userId)
+      .maybeSingle();
+
+    if (profileRow) {
+      privacyZoneMeters = Number(profileRow.privacy_zone_meters ?? 200);
+      summary.author = {
+        id: String(profileRow.id),
+        username: String(profileRow.username),
+        displayName: String(profileRow.display_name),
+        avatarUrl: profileRow.avatar_url ? String(profileRow.avatar_url) : null,
+      };
+    }
+  } catch {
+    // Non-fatal fallback
+  }
 
   const { data: splitRows } = await supabase
     .from("activity_splits")
@@ -198,7 +226,7 @@ export async function getActivityDetail(
     .eq("activity_id", activityId)
     .order("split_number", { ascending: true });
 
-  const splits = (splitRows ?? []).map((r) => mapSplitRow(r as Record<string, unknown>));
+  let splits = (splitRows ?? []).map((r) => mapSplitRow(r as Record<string, unknown>));
 
   let points: GpsPoint[] = [];
   let privacyTrimmed = false;
@@ -213,6 +241,40 @@ export async function getActivityDetail(
     points = (pointRows ?? []).map((r) =>
       mapPointRow(r as Record<string, unknown>, summary.clientSessionId)
     );
+
+    // If an activity was left in "recording" / uncomputed state with real GPS points,
+    // compute accurate preview metrics on the fly so zero real data is hidden.
+    if (
+      points.length > 0 &&
+      (summary.status === "recording" || summary.status === "interrupted" || summary.pointCount === 0)
+    ) {
+      const liveMetrics = computeActivityMetrics(points, summary.sportType, {
+        pausedTimeSec: summary.pausedTimeSec,
+        wasInterrupted: summary.status === "interrupted",
+      });
+      summary.distanceMeters = liveMetrics.distanceMeters;
+      summary.elapsedTimeSec = liveMetrics.elapsedTimeSec;
+      summary.movingTimeSec = liveMetrics.movingTimeSec;
+      summary.elevationGainM = liveMetrics.elevationGainM;
+      summary.elevationLossM = liveMetrics.elevationLossM;
+      summary.minAltitudeM = liveMetrics.minAltitudeM;
+      summary.maxAltitudeM = liveMetrics.maxAltitudeM;
+      summary.avgSpeedMps = liveMetrics.avgSpeedMps;
+      summary.maxSpeedMps = liveMetrics.maxSpeedMps;
+      summary.avgPaceSecPerKm = liveMetrics.avgPaceSecPerKm;
+      summary.bestPaceSecPerKm = liveMetrics.bestPaceSecPerKm;
+      summary.avgHeartRate = liveMetrics.avgHeartRate;
+      summary.maxHeartRate = liveMetrics.maxHeartRate;
+      summary.estimatedCalories = liveMetrics.estimatedCalories;
+      summary.summaryPolyline = liveMetrics.summaryPolyline;
+      summary.pointCount = liveMetrics.pointCount;
+      summary.filteredPointCount = liveMetrics.filteredPointCount;
+      summary.gpsQualityScore = liveMetrics.gpsQualityScore;
+      summary.missingDataNotes = liveMetrics.missingDataNotes;
+      if (splits.length === 0) {
+        splits = liveMetrics.splits;
+      }
+    }
   } else if (summary.summaryPolyline) {
     // Non-owner views ALWAYS receive privacy-trimmed route geometry (never raw owner points)
     const decoded = decodePolyline(summary.summaryPolyline);
@@ -222,9 +284,13 @@ export async function getActivityDetail(
       trimmed.coords.length >= 2 ? encodePolyline(trimmed.coords) : null;
   }
 
-  // Load likes and comments metadata
-  const [{ count: likeCount }, { data: myLike }, { data: commentRows }] =
-    await Promise.all([
+  // Load likes and comments independently so a failure never hides the activity
+  let likeCount = 0;
+  let likedByMe = false;
+  let comments: ActivityDetail["comments"] = [];
+
+  try {
+    const [{ count }, { data: myLike }, { data: commentRows }] = await Promise.all([
       supabase
         .from("activity_likes")
         .select("*", { count: "exact", head: true })
@@ -237,34 +303,54 @@ export async function getActivityDetail(
         .maybeSingle(),
       supabase
         .from("activity_comments")
-        .select("id, activity_id, user_id, content, created_at, profiles(id, username, display_name, avatar_url)")
+        .select("id, activity_id, user_id, content, created_at")
         .eq("activity_id", activityId)
         .order("created_at", { ascending: true }),
     ]);
+
+    likeCount = count ?? 0;
+    likedByMe = Boolean(myLike);
+
+    if (commentRows && commentRows.length > 0) {
+      const authorIds = Array.from(new Set(commentRows.map((c) => String(c.user_id))));
+      const { data: authorProfiles } = await supabase
+        .from("profiles")
+        .select("id, username, display_name, avatar_url")
+        .in("id", authorIds);
+      const profileMap = new Map<string, Record<string, unknown>>();
+      for (const ap of authorProfiles ?? []) {
+        profileMap.set(String(ap.id), ap as Record<string, unknown>);
+      }
+
+      comments = commentRows.map((c) => {
+        const p = profileMap.get(String(c.user_id));
+        return {
+          id: String(c.id),
+          activityId: String(c.activity_id),
+          userId: String(c.user_id),
+          content: String(c.content),
+          createdAt: String(c.created_at),
+          author: {
+            id: String(p?.id ?? c.user_id),
+            username: String(p?.username ?? "athlete"),
+            displayName: String(p?.display_name ?? "Athlete"),
+            avatarUrl: p?.avatar_url ? String(p.avatar_url) : null,
+          },
+        };
+      });
+    }
+  } catch {
+    // Non-fatal fallback
+  }
 
   return {
     ...summary,
     points,
     splits,
     privacyTrimmed,
-    likeCount: likeCount ?? 0,
-    likedByMe: Boolean(myLike),
-    comments: (commentRows ?? []).map((c) => {
-      const p = c.profiles as unknown as Record<string, unknown>;
-      return {
-        id: String(c.id),
-        activityId: String(c.activity_id),
-        userId: String(c.user_id),
-        content: String(c.content),
-        createdAt: String(c.created_at),
-        author: {
-          id: String(p?.id ?? c.user_id),
-          username: String(p?.username ?? "athlete"),
-          displayName: String(p?.display_name ?? "Athlete"),
-          avatarUrl: p?.avatar_url ? String(p.avatar_url) : null,
-        },
-      };
-    }),
+    likeCount,
+    likedByMe,
+    comments,
   };
 }
 

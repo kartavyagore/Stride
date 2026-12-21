@@ -69,27 +69,42 @@ export async function POST(request: Request) {
     ? `\n\nThe user opened this chat from activity ID: "${body.activityId}". Call getActivityDetails with that ID first before summarizing.`
     : "";
 
-  const modelMessages = await convertToModelMessages(body.messages);
+  try {
+    const modelMessages = await convertToModelMessages(body.messages);
 
-  const result = streamText({
-    model,
-    system: STRIDE_AI_SYSTEM_PROMPT + extraContext,
-    messages: modelMessages,
-    tools: buildCoachTools(user.id),
-    stopWhen: stepCountIs(5),
-    temperature: 0.4,
-    onFinish: async ({ text }) => {
-      if (body.conversationId && text) {
-        await supabase.from("ai_messages").insert({
-          conversation_id: body.conversationId,
-          user_id: user.id,
-          role: "assistant",
-          content: text,
-          parts: [{ type: "text", text }],
-        });
-      }
-    },
-  });
+    const result = streamText({
+      model,
+      system: STRIDE_AI_SYSTEM_PROMPT + extraContext,
+      messages: modelMessages,
+      tools: buildCoachTools(user.id),
+      stopWhen: stepCountIs(5),
+      temperature: 0.4,
+      onFinish: async ({ text }) => {
+        if (body.conversationId && text) {
+          await supabase.from("ai_messages").insert({
+            conversation_id: body.conversationId,
+            user_id: user.id,
+            role: "assistant",
+            content: text,
+            parts: [{ type: "text", text }],
+          });
+        }
+      },
+    });
 
-  return result.toUIMessageStreamResponse();
+    return result.toUIMessageStreamResponse({
+      onError: (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error("[STRIDE AI Coach stream error]", msg);
+        return `AI Coach error: ${msg}`;
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Unexpected AI provider error.";
+    console.error("[STRIDE AI Coach request error]", msg);
+    return NextResponse.json(
+      { error: `AI Coach error: ${msg}` },
+      { status: 502 }
+    );
+  }
 }

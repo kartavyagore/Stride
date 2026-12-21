@@ -2,8 +2,19 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { Calendar as CalendarIcon, List, Search, ArrowRight, Upload, Navigation } from "lucide-react";
-import { format, startOfMonth, endOfMonth, eachDayOfInterval, getDay } from "date-fns";
+import { useRouter } from "next/navigation";
+import {
+  ArrowRight,
+  Calendar as CalendarIcon,
+  List,
+  Loader2,
+  Navigation,
+  Search,
+  Trash2,
+  Upload,
+} from "lucide-react";
+import { eachDayOfInterval, endOfMonth, format, getDay, startOfMonth } from "date-fns";
+import { toast } from "sonner";
 import { RouteThumbnail } from "@/components/maps/route-thumbnail";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,12 +38,38 @@ export function ActivityList({
   activities: ActivitySummary[];
   unit?: UnitSystem;
 }) {
+  const router = useRouter();
+  const [items, setItems] = React.useState(activities);
+  const [deletingId, setDeletingId] = React.useState<string | null>(null);
   const [view, setView] = React.useState<"list" | "calendar">("list");
   const [sportFilter, setSportFilter] = React.useState<"all" | SportType>("all");
   const [search, setSearch] = React.useState("");
 
+  const handleDelete = async (e: React.MouseEvent, act: ActivitySummary) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!window.confirm(`Delete "${act.title}" permanently? This cannot be undone.`)) {
+      return;
+    }
+
+    setDeletingId(act.id);
+    try {
+      const res = await fetch(`/api/activities/${act.id}`, { method: "DELETE" });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        toast.error(body.error || "Could not delete activity.");
+        return;
+      }
+      setItems((prev) => prev.filter((item) => item.id !== act.id));
+      toast.success("Activity deleted.");
+      router.refresh();
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const filtered = React.useMemo(() => {
-    return activities.filter((a) => {
+    return items.filter((a) => {
       if (sportFilter !== "all" && a.sportType !== sportFilter) return false;
       if (search.trim()) {
         const q = search.toLowerCase();
@@ -43,7 +80,7 @@ export function ActivityList({
       }
       return true;
     });
-  }, [activities, sportFilter, search]);
+  }, [items, sportFilter, search]);
 
   const calendarDays = React.useMemo(() => {
     const now = new Date();
@@ -83,7 +120,7 @@ export function ActivityList({
               className={`rounded-lg px-3 py-1.5 text-xs font-semibold capitalize transition-colors ${
                 sportFilter === sp
                   ? "bg-primary text-white"
-                  : "bg-card text-muted-foreground hover:text-foreground border border-border"
+                  : "border border-border bg-card text-muted-foreground hover:text-foreground"
               }`}
             >
               {sp === "all" ? "All" : sportLabel(sp)}
@@ -116,7 +153,7 @@ export function ActivityList({
           <CardContent className="p-10 text-center">
             <p className="text-sm font-semibold text-white">No matching activities</p>
             <p className="mt-1 text-xs text-muted-foreground">
-              Adjust your filters, record a new GPS activity, or import a GPX/TCX file.
+              Adjust your filters, record a new GPS activity, or import a GPX/TCX/FIT file.
             </p>
             <div className="mt-4 flex justify-center gap-2">
               <Button asChild size="sm">
@@ -128,7 +165,7 @@ export function ActivityList({
               <Button asChild size="sm" variant="secondary">
                 <Link href="/integrations">
                   <Upload className="h-4 w-4" />
-                  Import GPX
+                  Import Route
                 </Link>
               </Button>
             </div>
@@ -137,9 +174,15 @@ export function ActivityList({
       ) : view === "list" ? (
         <div className="space-y-3">
           {filtered.map((act) => (
-            <Link key={act.id} href={`/activities/${act.id}`} className="block">
-              <Card className="border-border transition-colors hover:border-primary/40 hover:bg-card-elevated">
-                <CardContent className="flex items-center gap-4 p-4">
+            <Card
+              key={act.id}
+              className="border-border transition-colors hover:border-primary/40 hover:bg-card-elevated"
+            >
+              <CardContent className="flex items-center gap-3 p-4">
+                <Link
+                  href={`/activities/${act.id}`}
+                  className="flex min-w-0 flex-1 items-center gap-4"
+                >
                   <RouteThumbnail
                     polyline={act.summaryPolyline}
                     color={sportColor(act.sportType)}
@@ -150,21 +193,26 @@ export function ActivityList({
                       <Badge variant="default" className="text-[10px] uppercase">
                         {sportLabel(act.sportType)}
                       </Badge>
+                      {act.status !== "completed" && (
+                        <Badge variant="warning" className="text-[10px] uppercase">
+                          {act.status}
+                        </Badge>
+                      )}
                       <span className="text-xs text-muted-foreground">
                         {formatDateShort(act.startedAt)}
                       </span>
-                      {act.source !== "web_gps" && (
+                      {act.gpsQualityScore !== null && (
                         <Badge variant="secondary" className="text-[10px]">
-                          {act.source.replace("_", " ")}
+                          GPS {act.gpsQualityScore}/100
                         </Badge>
                       )}
                     </div>
                     <h2 className="truncate text-base font-semibold text-white">
                       {act.title}
                     </h2>
-                    <div className="grid grid-cols-2 gap-2 text-xs tabular-nums sm:flex sm:gap-6">
+                    <div className="grid grid-cols-2 gap-2 text-xs tabular-nums sm:flex sm:flex-wrap sm:gap-5">
                       <div>
-                        <span className="text-muted-foreground">Distance </span>
+                        <span className="text-muted-foreground">Dist </span>
                         <span className="font-semibold text-white">
                           {formatDistance(act.distanceMeters, unit)}
                         </span>
@@ -187,12 +235,36 @@ export function ActivityList({
                           {formatElevation(act.elevationGainM, unit)}
                         </span>
                       </div>
+                      {act.avgHeartRate && (
+                        <div>
+                          <span className="text-muted-foreground">HR </span>
+                          <span className="font-semibold text-primary">
+                            {act.avgHeartRate} bpm
+                          </span>
+                        </div>
+                      )}
                     </div>
                   </div>
-                  <ArrowRight className="h-4 w-4 shrink-0 text-muted-foreground" />
-                </CardContent>
-              </Card>
-            </Link>
+                  <ArrowRight className="hidden h-4 w-4 shrink-0 text-muted-foreground sm:block" />
+                </Link>
+
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  disabled={deletingId === act.id}
+                  onClick={(e) => handleDelete(e, act)}
+                  aria-label={`Delete ${act.title}`}
+                  className="shrink-0 text-muted-foreground hover:bg-destructive/15 hover:text-red-400"
+                >
+                  {deletingId === act.id ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Trash2 className="h-4 w-4" />
+                  )}
+                </Button>
+              </CardContent>
+            </Card>
           ))}
         </div>
       ) : (
@@ -214,13 +286,13 @@ export function ActivityList({
               ))}
               {calendarDays.days.map((day) => {
                 const key = format(day, "yyyy-MM-dd");
-                const items = calendarDays.byDay.get(key) ?? [];
-                const totalMeters = items.reduce((s, a) => s + a.distanceMeters, 0);
+                const itemsForDay = calendarDays.byDay.get(key) ?? [];
+                const totalMeters = itemsForDay.reduce((s, a) => s + a.distanceMeters, 0);
                 return (
                   <div
                     key={key}
                     className={`flex h-16 flex-col justify-between rounded-lg border p-1.5 text-left ${
-                      items.length > 0
+                      itemsForDay.length > 0
                         ? "border-primary/40 bg-primary/10"
                         : "border-border bg-surface/60"
                     }`}
@@ -228,9 +300,9 @@ export function ActivityList({
                     <span className="text-[11px] font-medium text-muted-foreground">
                       {format(day, "d")}
                     </span>
-                    {items.length > 0 && (
+                    {itemsForDay.length > 0 && (
                       <Link
-                        href={`/activities/${items[0].id}`}
+                        href={`/activities/${itemsForDay[0].id}`}
                         className="truncate text-[10px] font-bold text-primary tabular-nums"
                       >
                         {formatDistance(totalMeters, unit, 1)}
