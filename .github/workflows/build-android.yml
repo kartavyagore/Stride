@@ -39,6 +39,42 @@ jobs:
           distribution: "temurin"
           java-version: "21"
 
+      - name: Cache Gradle packages & wrapper
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('package-lock.json', 'capacitor.config.ts') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Configure Google Maven Central mirror (avoids HTTP 429)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat <<'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          def replaceMavenCentral = { repos ->
+              repos.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def url = repo.url.toString()
+                      if (url.startsWith("https://repo.maven.apache.org/maven2") || url.startsWith("https://repo1.maven.org/maven2")) {
+                          repo.setUrl("https://maven-central.storage-download.googleapis.com/maven2/")
+                      }
+                  }
+              }
+          }
+          settingsEvaluated { settings ->
+              replaceMavenCentral(settings.pluginManagement.repositories)
+              replaceMavenCentral(settings.dependencyResolutionManagement.repositories)
+          }
+          allprojects {
+              buildscript {
+                  replaceMavenCentral(repositories)
+              }
+              replaceMavenCentral(repositories)
+          }
+          EOF
+
       - name: Verify pre-installed Android SDK & accept licenses
         run: |
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -82,7 +118,17 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          for attempt in 1 2 3; do
+            echo "Gradle build attempt $attempt/3..."
+            if ./gradlew assembleDebug --no-daemon; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Transient build/download error — waiting 15s before retry..."
+              sleep 15
+            fi
+          done
+          exit 1
 
       - name: Upload STRIDE AI Android APK
         uses: actions/upload-artifact@v4
