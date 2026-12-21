@@ -60,10 +60,12 @@ export function ActivityDetailView({
   activity,
   viewerUserId,
   unit = "km",
+  privacyZoneMeters = 200,
 }: {
   activity: ActivityDetail;
   viewerUserId: string;
   unit?: UnitSystem;
+  privacyZoneMeters?: number;
 }) {
   const router = useRouter();
   const isOwner = activity.userId === viewerUserId;
@@ -266,7 +268,11 @@ export function ActivityDetailView({
                 Analyze with AI
               </Link>
             </Button>
-            <ShareCardButton activity={activity} unit={unit} />
+            <ShareCardButton
+              activity={activity}
+              unit={unit}
+              privacyRadiusMeters={privacyZoneMeters}
+            />
             {isOwner && (
               <>
                 <Button asChild variant="secondary" size="sm">

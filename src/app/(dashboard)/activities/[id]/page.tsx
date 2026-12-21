@@ -29,6 +29,7 @@ export default async function ActivityDetailPage({
       activity={activity}
       viewerUserId={user.id}
       unit={profile?.preferredUnit ?? "km"}
+      privacyZoneMeters={profile?.privacyZoneMeters ?? 200}
     />
   );
 }
