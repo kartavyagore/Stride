@@ -194,9 +194,12 @@ export function evaluateGpsPoint(
     };
   }
 
-  // Jitter suppression: ignore micro-drift smaller than threshold and less than 40% of accuracy circle
-  const effectiveAccuracy = candidate.accuracyM ?? 8;
-  const adaptiveMinDisp = Math.max(minDisplacement, Math.min(effectiveAccuracy * 0.4, 8));
+  // Jitter suppression: only inflate displacement floor when accuracy is explicitly reported
+  // so GPX/TCX/FIT imports (accuracyM === null) keep dense 1 Hz walking/hiking points.
+  const adaptiveMinDisp =
+    candidate.accuracyM !== null
+      ? Math.max(minDisplacement, Math.min(candidate.accuracyM * 0.4, 8))
+      : minDisplacement;
   if (dist < adaptiveMinDisp && dtSec < 12) {
     return {
       accepted: false,

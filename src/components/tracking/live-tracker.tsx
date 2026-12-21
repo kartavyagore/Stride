@@ -14,6 +14,7 @@ import {
   Footprints,
   HeartPulse,
   Loader2,
+  Lock,
   Mountain,
   Pause,
   Play,
@@ -21,6 +22,7 @@ import {
   RefreshCw,
   Square,
   Trash2,
+  Unlock,
   Volume2,
   VolumeX,
   Wifi,
@@ -91,13 +93,20 @@ export function LiveTracker({
   const store = useTrackingStore();
 
   const watchIdRef = React.useRef<number | null>(null);
-  const wakeLockRef = React.useRef<{ release: () => Promise<void> } | null>(null);
+  const wakeLockRef = React.useRef<{
+    release: () => Promise<void>;
+    addEventListener?: (type: string, cb: () => void) => void;
+  } | null>(null);
   const syncTimerRef = React.useRef<number | null>(null);
   const beaconTimerRef = React.useRef<number | null>(null);
+  const heartbeatTimerRef = React.useRef<number | null>(null);
+  const lastFixAtMsRef = React.useRef<number>(0);
+  const gpsQueueRef = React.useRef<Promise<void>>(Promise.resolve());
   const syncingRef = React.useRef(false);
   const kalmanRef = React.useRef(new GpsKalmanFilter(3.0));
   const bleMonitorRef = React.useRef<BluetoothHeartRateMonitor | null>(null);
   const latestBpmRef = React.useRef<number | null>(null);
+  const bleLastUpdatedRef = React.useRef<number | null>(null);
   const lastSplitAnnouncedRef = React.useRef(0);
   const slowTicksRef = React.useRef(0);
   const autoPausedRef = React.useRef(false);
@@ -125,6 +134,26 @@ export function LiveTracker({
   const [useKalman, setUseKalman] = React.useState(true);
   const [beaconToken, setBeaconToken] = React.useState<string | null>(null);
   const [beaconEnabled, setBeaconEnabled] = React.useState(false);
+  const [pocketMode, setPocketMode] = React.useState(false);
+  const [wakeLockActive, setWakeLockActive] = React.useState(false);
+
+  // Live refs so watchPosition never reads stale closure values when toggled mid-workout
+  const audioCuesRef = React.useRef(audioCues);
+  const autoPauseSettingRef = React.useRef(autoPause);
+  const useKalmanRef = React.useRef(useKalman);
+  const unitRef = React.useRef(unit);
+  React.useEffect(() => {
+    audioCuesRef.current = audioCues;
+  }, [audioCues]);
+  React.useEffect(() => {
+    autoPauseSettingRef.current = autoPause;
+  }, [autoPause]);
+  React.useEffect(() => {
+    useKalmanRef.current = useKalman;
+  }, [useKalman]);
+  React.useEffect(() => {
+    unitRef.current = unit;
+  }, [unit]);
 
   React.useEffect(() => {
     setBleSupported(isWebBluetoothSupported());
@@ -171,18 +200,35 @@ export function LiveTracker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canSyncCloud]);
 
+  // Warn before accidentally closing/reloading tab during an active workout
+  React.useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const s = useTrackingStore.getState();
+      if (s.status === "recording" || s.status === "paused" || s.status === "interrupted") {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
   React.useEffect(() => {
     const onVisibilityChange = () => {
       const s = useTrackingStore.getState();
-      if (s.status !== "recording") return;
+      if (s.status !== "recording" && s.status !== "interrupted") return;
       if (document.hidden) {
         s.markInterrupted(Date.now(), "visibility_hidden");
         s.setVisibilityWarning(true);
         const snap = s.getSnapshot();
         if (snap) void saveLocalSession(snap);
       } else {
-        s.setVisibilityWarning(true);
+        // Re-acquire Wake Lock and probe GPS immediately upon returning to Chrome!
+        void requestWakeLock();
         void flushSyncQueue();
+        if (Date.now() - lastFixAtMsRef.current > 8_000) {
+          startGpsWatch();
+        }
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -204,6 +250,7 @@ export function LiveTracker({
       }
       if (syncTimerRef.current !== null) window.clearInterval(syncTimerRef.current);
       if (beaconTimerRef.current !== null) window.clearInterval(beaconTimerRef.current);
+      if (heartbeatTimerRef.current !== null) window.clearInterval(heartbeatTimerRef.current);
       void wakeLockRef.current?.release().catch(() => {});
     };
   }, []);
@@ -213,6 +260,7 @@ export function LiveTracker({
     if (bleState.connected) {
       bleMonitorRef.current.disconnect();
       latestBpmRef.current = null;
+      bleLastUpdatedRef.current = null;
       toast.info("Heart rate sensor disconnected.");
       return;
     }
@@ -220,14 +268,19 @@ export function LiveTracker({
     const res = await bleMonitorRef.current.connect(
       (reading) => {
         latestBpmRef.current = reading.bpm;
+        bleLastUpdatedRef.current = reading.timestampMs;
       },
       (state) => {
+        if (!state.connected) {
+          latestBpmRef.current = null;
+          bleLastUpdatedRef.current = null;
+        }
         setBleState(state);
       }
     );
     if (res.connected) {
       toast.success(`Paired ${res.deviceName || "Mi Band 3"}! Recording live BPM.`);
-      speakCue("Heart rate sensor connected", audioCues);
+      speakCue("Heart rate sensor connected", audioCuesRef.current);
     } else if (res.error) {
       toast.error(res.error);
     }
@@ -292,21 +345,35 @@ export function LiveTracker({
     try {
       if ("wakeLock" in navigator) {
         const nav = navigator as Navigator & {
-          wakeLock?: { request: (type: "screen") => Promise<{ release: () => Promise<void> }> };
+          wakeLock?: {
+            request: (type: "screen") => Promise<{
+              release: () => Promise<void>;
+              addEventListener: (type: string, cb: () => void) => void;
+            }>;
+          };
         };
-        wakeLockRef.current = (await nav.wakeLock?.request("screen")) ?? null;
+        const sentinel = await nav.wakeLock?.request("screen");
+        if (sentinel) {
+          wakeLockRef.current = sentinel;
+          setWakeLockActive(true);
+          sentinel.addEventListener("release", () => {
+            setWakeLockActive(false);
+          });
+        }
       }
     } catch {
-      // ignore
+      setWakeLockActive(false);
     }
   };
 
   const releaseWakeLock = async () => {
     try {
       await wakeLockRef.current?.release();
-      wakeLockRef.current = null;
     } catch {
       // ignore
+    } finally {
+      wakeLockRef.current = null;
+      setWakeLockActive(false);
     }
   };
 
@@ -345,7 +412,155 @@ export function LiveTracker({
       window.clearInterval(syncTimerRef.current);
       syncTimerRef.current = null;
     }
+    if (heartbeatTimerRef.current !== null) {
+      window.clearInterval(heartbeatTimerRef.current);
+      heartbeatTimerRef.current = null;
+    }
     void releaseWakeLock();
+  };
+
+  const handleGpsPosition = (position: GeolocationPosition) => {
+    // Serialize async processing so concurrent ticks never collide on nextSeq or lastPoint
+    gpsQueueRef.current = gpsQueueRef.current.then(async () => {
+      const s = useTrackingStore.getState();
+      if (s.status !== "recording" && s.status !== "interrupted") return;
+
+      const nowMs = position.timestamp || Date.now();
+      lastFixAtMsRef.current = Date.now();
+
+      const rawLat = position.coords.latitude;
+      const rawLng = position.coords.longitude;
+      const accuracyM = Number.isFinite(position.coords.accuracy)
+        ? position.coords.accuracy
+        : null;
+
+      const prevAccepted = s.lastPoint
+        ? {
+            lat: s.lastPoint.lat,
+            lng: s.lastPoint.lng,
+            timestampMs: s.lastPoint.timestampMs,
+            accuracyM: s.lastPoint.accuracyM,
+            segmentIndex: s.lastPoint.segmentIndex,
+          }
+        : null;
+
+      // 1. FILTER RAW FIX FIRST so teleports/(0,0)/poor-accuracy glitches NEVER poison Kalman!
+      const rawDecision = evaluateGpsPoint(
+        {
+          lat: rawLat,
+          lng: rawLng,
+          timestampMs: nowMs,
+          accuracyM,
+          segmentIndex: s.currentSegmentIndex,
+        },
+        prevAccepted,
+        s.sportType
+      );
+
+      // 2. Smooth only accepted fixes when Kalman is enabled
+      const finalCoords =
+        rawDecision.accepted && useKalmanRef.current
+          ? kalmanRef.current.process(rawLat, rawLng, accuracyM, nowMs)
+          : { lat: rawLat, lng: rawLng };
+
+      // 3. Auto-Pause heuristic using live ref
+      if (
+        autoPauseSettingRef.current &&
+        position.coords.speed !== null &&
+        Number.isFinite(position.coords.speed)
+      ) {
+        if (position.coords.speed < 0.45) {
+          slowTicksRef.current += 1;
+          if (slowTicksRef.current >= 4 && !autoPausedRef.current) {
+            autoPausedRef.current = true;
+            speakCue("Auto paused", audioCuesRef.current);
+          }
+        } else if (position.coords.speed > 0.85) {
+          slowTicksRef.current = 0;
+          if (autoPausedRef.current) {
+            autoPausedRef.current = false;
+            speakCue("Auto resumed", audioCuesRef.current);
+          }
+        }
+      }
+
+      if (rawDecision.isGap && prevAccepted) {
+        s.markInterrupted(
+          nowMs,
+          "gps_timeout",
+          Math.round((nowMs - prevAccepted.timestampMs) / 1000)
+        );
+      }
+
+      // Reject stale HR readings older than 15 seconds
+      const currentHr =
+        bleLastUpdatedRef.current && Date.now() - bleLastUpdatedRef.current < 15_000
+          ? latestBpmRef.current
+          : null;
+
+      const point: GpsPoint = {
+        clientPointId: `${s.sessionId}-pt-${s.nextSeq}-${nowMs}`,
+        sessionId: s.sessionId!,
+        seq: s.nextSeq,
+        segmentIndex: s.currentSegmentIndex,
+        recordedAt: new Date(nowMs).toISOString(),
+        timestampMs: nowMs,
+        lat: finalCoords.lat,
+        lng: finalCoords.lng,
+        altitudeM:
+          position.coords.altitude !== null && Number.isFinite(position.coords.altitude)
+            ? position.coords.altitude
+            : null,
+        accuracyM,
+        altitudeAccuracyM:
+          position.coords.altitudeAccuracy !== null &&
+          Number.isFinite(position.coords.altitudeAccuracy)
+            ? position.coords.altitudeAccuracy
+            : null,
+        speedMps:
+          position.coords.speed !== null &&
+          Number.isFinite(position.coords.speed) &&
+          position.coords.speed >= 0
+            ? position.coords.speed
+            : null,
+        headingDeg:
+          position.coords.heading !== null &&
+          Number.isFinite(position.coords.heading) &&
+          position.coords.heading >= 0
+            ? position.coords.heading
+            : null,
+        heartRate: currentHr,
+        cadence: null,
+        isFilteredOut: !rawDecision.accepted || autoPausedRef.current,
+        filterReason: autoPausedRef.current ? "auto_paused" : rawDecision.reason,
+        synced: false,
+      };
+
+      s.addPoint(
+        point,
+        !point.isFilteredOut ? rawDecision.distanceFromPrevMeters : 0
+      );
+      await appendLocalGpsPoint(point);
+
+      // Hands-free audio split announcement every 1 km / 1 mi using live refs
+      const nextState = useTrackingStore.getState();
+      const activeUnit = unitRef.current;
+      const splitUnitMeters = activeUnit === "mi" ? 1609.344 : 1000;
+      const completedSplits = Math.floor(nextState.distanceMeters / splitUnitMeters);
+      if (completedSplits > lastSplitAnnouncedRef.current) {
+        lastSplitAnnouncedRef.current = completedSplits;
+        announceSplitCue({
+          splitNumber: completedSplits,
+          unit: activeUnit,
+          paceSecPerKm: nextState.avgPaceSecPerKm,
+          heartRate: currentHr,
+          enabled: audioCuesRef.current,
+        });
+      }
+
+      const snap = nextState.getSnapshot();
+      if (snap) await saveLocalSession(snap);
+    });
   };
 
   const startGpsWatch = () => {
@@ -358,136 +573,10 @@ export function LiveTracker({
     stopGpsWatch();
     store.setGpsStatus("searching");
     void requestWakeLock();
+    lastFixAtMsRef.current = Date.now();
 
     watchIdRef.current = navigator.geolocation.watchPosition(
-      async (position) => {
-        const s = useTrackingStore.getState();
-        if (s.status !== "recording" && s.status !== "interrupted") return;
-
-        const nowMs = position.timestamp || Date.now();
-        const rawLat = position.coords.latitude;
-        const rawLng = position.coords.longitude;
-        const accuracyM = Number.isFinite(position.coords.accuracy)
-          ? position.coords.accuracy
-          : null;
-
-        // Optional 2D Kalman smoothing for steadier live route & pace
-        const smoothed = useKalman
-          ? kalmanRef.current.process(rawLat, rawLng, accuracyM, nowMs)
-          : { lat: rawLat, lng: rawLng };
-
-        const candidate = {
-          lat: smoothed.lat,
-          lng: smoothed.lng,
-          timestampMs: nowMs,
-          accuracyM,
-          segmentIndex: s.currentSegmentIndex,
-        };
-
-        const prevAccepted = s.lastPoint
-          ? {
-              lat: s.lastPoint.lat,
-              lng: s.lastPoint.lng,
-              timestampMs: s.lastPoint.timestampMs,
-              accuracyM: s.lastPoint.accuracyM,
-              segmentIndex: s.lastPoint.segmentIndex,
-            }
-          : null;
-
-        const decision = evaluateGpsPoint(candidate, prevAccepted, s.sportType);
-
-        // Auto-Pause heuristic when enabled
-        if (autoPause && position.coords.speed !== null && Number.isFinite(position.coords.speed)) {
-          if (position.coords.speed < 0.45) {
-            slowTicksRef.current += 1;
-            if (slowTicksRef.current >= 4 && !autoPausedRef.current) {
-              autoPausedRef.current = true;
-              speakCue("Auto paused", audioCues);
-            }
-          } else if (position.coords.speed > 0.85) {
-            slowTicksRef.current = 0;
-            if (autoPausedRef.current) {
-              autoPausedRef.current = false;
-              speakCue("Auto resumed", audioCues);
-            }
-          }
-        }
-
-        if (decision.isGap && prevAccepted) {
-          s.markInterrupted(
-            nowMs,
-            "gps_timeout",
-            Math.round((nowMs - prevAccepted.timestampMs) / 1000)
-          );
-        }
-
-        const currentHr =
-          bleState.lastUpdatedMs && Date.now() - bleState.lastUpdatedMs < 15_000
-            ? latestBpmRef.current
-            : latestBpmRef.current;
-
-        const point: GpsPoint = {
-          clientPointId: `${s.sessionId}-pt-${s.nextSeq}-${nowMs}`,
-          sessionId: s.sessionId!,
-          seq: s.nextSeq,
-          segmentIndex: s.currentSegmentIndex,
-          recordedAt: new Date(nowMs).toISOString(),
-          timestampMs: nowMs,
-          lat: candidate.lat,
-          lng: candidate.lng,
-          altitudeM:
-            position.coords.altitude !== null && Number.isFinite(position.coords.altitude)
-              ? position.coords.altitude
-              : null,
-          accuracyM,
-          altitudeAccuracyM:
-            position.coords.altitudeAccuracy !== null &&
-            Number.isFinite(position.coords.altitudeAccuracy)
-              ? position.coords.altitudeAccuracy
-              : null,
-          speedMps:
-            position.coords.speed !== null &&
-            Number.isFinite(position.coords.speed) &&
-            position.coords.speed >= 0
-              ? position.coords.speed
-              : null,
-          headingDeg:
-            position.coords.heading !== null &&
-            Number.isFinite(position.coords.heading) &&
-            position.coords.heading >= 0
-              ? position.coords.heading
-              : null,
-          heartRate: currentHr,
-          cadence: null,
-          isFilteredOut: !decision.accepted || autoPausedRef.current,
-          filterReason: autoPausedRef.current ? "auto_paused" : decision.reason,
-          synced: false,
-        };
-
-        await appendLocalGpsPoint(point);
-        s.addPoint(
-          point,
-          !point.isFilteredOut ? decision.distanceFromPrevMeters : 0
-        );
-
-        // Hands-free audio split announcement every 1 km / 1 mi
-        const nextState = useTrackingStore.getState();
-        const splitUnitMeters = unit === "mi" ? 1609.344 : 1000;
-        const completedSplits = Math.floor(nextState.distanceMeters / splitUnitMeters);
-        if (completedSplits > lastSplitAnnouncedRef.current) {
-          lastSplitAnnouncedRef.current = completedSplits;
-          announceSplitCue({
-            splitNumber: completedSplits,
-            unit,
-            paceSecPerKm: nextState.avgPaceSecPerKm,
-            heartRate: currentHr,
-            enabled: audioCues,
-          });
-        }
-
-        const snap = nextState.getSnapshot();
-        if (snap) await saveLocalSession(snap);
-      },
+      handleGpsPosition,
       (err) => {
         const s = useTrackingStore.getState();
         if (err.code === err.PERMISSION_DENIED) {
@@ -511,6 +600,23 @@ export function LiveTracker({
       }
     );
 
+    // 12-second heartbeat recovery: if Chrome throttles/stalls watchPosition, probe manually
+    heartbeatTimerRef.current = window.setInterval(() => {
+      const s = useTrackingStore.getState();
+      if ((s.status === "recording" || s.status === "interrupted") && !document.hidden) {
+        if (Date.now() - lastFixAtMsRef.current > 12_000) {
+          navigator.geolocation.getCurrentPosition(handleGpsPosition, () => {}, {
+            enableHighAccuracy: true,
+            maximumAge: 5000,
+            timeout: 10000,
+          });
+        }
+        if (!wakeLockRef.current) {
+          void requestWakeLock();
+        }
+      }
+    }, 12_000);
+
     syncTimerRef.current = window.setInterval(() => {
       void flushSyncQueue();
     }, 15_000);
@@ -521,6 +627,13 @@ export function LiveTracker({
     lastSplitAnnouncedRef.current = 0;
     slowTicksRef.current = 0;
     autoPausedRef.current = false;
+
+    // Ask browser to protect IndexedDB GPS queue from automatic storage eviction
+    try {
+      await navigator.storage?.persist?.();
+    } catch {
+      // non-fatal
+    }
 
     const sessionId =
       typeof crypto !== "undefined" && crypto.randomUUID
@@ -776,14 +889,28 @@ export function LiveTracker({
         </Button>
 
         {isActive && (
-          <Button
-            size="sm"
-            variant={beaconEnabled ? "default" : "outline"}
-            onClick={handleToggleBeacon}
-          >
-            <Radio className={`h-3.5 w-3.5 ${beaconEnabled ? "animate-pulse" : ""}`} />
-            {beaconEnabled ? "Beacon Live" : "Share Live Link"}
-          </Button>
+          <>
+            <Button
+              size="sm"
+              variant={wakeLockActive ? "accent" : "secondary"}
+              onClick={() => {
+                void requestWakeLock();
+                setPocketMode(true);
+              }}
+              title="Pure-black OLED screen saver keeps Chrome & GPS alive in your pocket without accidental taps"
+            >
+              <Lock className="h-3.5 w-3.5" />
+              Pocket Mode
+            </Button>
+            <Button
+              size="sm"
+              variant={beaconEnabled ? "default" : "outline"}
+              onClick={handleToggleBeacon}
+            >
+              <Radio className={`h-3.5 w-3.5 ${beaconEnabled ? "animate-pulse" : ""}`} />
+              {beaconEnabled ? "Beacon Live" : "Share Live Link"}
+            </Button>
+          </>
         )}
       </div>
 
@@ -1088,6 +1215,78 @@ export function LiveTracker({
               </div>
             </CardContent>
           </Card>
+        </div>
+      )}
+
+      {/* Pocket Mode: Pure-black OLED dimmer keeping Chrome & Wake Lock alive inside your pocket */}
+      {pocketMode && isActive && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-black p-8 text-center select-none"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Pocket Mode OLED lock screen"
+        >
+          <div className="space-y-2 pt-8">
+            <p className="text-xs font-semibold uppercase tracking-widest text-neutral-500">
+              Pocket Mode · Keep Chrome Open
+            </p>
+            <div className="inline-flex items-center gap-2 rounded-full border border-neutral-800 px-3 py-1 text-[11px] text-neutral-400">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  wakeLockActive ? "bg-emerald-500" : "bg-amber-500"
+                }`}
+              />
+              {wakeLockActive ? "Screen Wake Lock Active" : "Tap screen to keep awake"}
+            </div>
+          </div>
+
+          <div className="space-y-6">
+            <div>
+              <p className="text-[11px] uppercase tracking-widest text-neutral-600">
+                Active Time
+              </p>
+              <p className="metric-value text-7xl font-bold text-neutral-300 tabular-nums">
+                {formatDuration(store.activeTimeSec)}
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-10">
+              <div>
+                <p className="text-[11px] uppercase tracking-widest text-neutral-600">
+                  Distance ({unit})
+                </p>
+                <p className="metric-value text-5xl font-bold text-neutral-300 tabular-nums">
+                  {formatDistanceValue(store.distanceMeters, unit)}
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] uppercase tracking-widest text-neutral-600">
+                  Avg Pace
+                </p>
+                <p className="metric-value text-5xl font-bold text-emerald-500/80 tabular-nums">
+                  {formatPace(store.avgPaceSecPerKm, unit)}
+                </p>
+              </div>
+            </div>
+            <p className="text-xs text-neutral-600 tabular-nums">
+              {gpsLabel} · {store.points.length} GPS pts saved locally
+            </p>
+          </div>
+
+          <div className="pb-8 space-y-3 w-full max-w-xs">
+            <Button
+              variant="outline"
+              size="xl"
+              onDoubleClick={() => setPocketMode(false)}
+              onClick={() => toast.info("Double-tap Unlock to exit Pocket Mode.")}
+              className="w-full rounded-2xl border-neutral-800 bg-neutral-950 text-neutral-300 hover:bg-neutral-900"
+            >
+              <Unlock className="h-5 w-5" />
+              Double-Tap to Unlock
+            </Button>
+            <p className="text-[10px] text-neutral-700">
+              Do NOT press the hardware power button — Android/iOS stops browser GPS when the screen locks. This black OLED view saves battery while recording continuously.
+            </p>
+          </div>
         </div>
       )}
     </div>

@@ -1,6 +1,7 @@
 /**
- * Lightweight 1D-per-axis GPS Kalman smoother (inspired by Android GPS Kalman filters).
- * Reduces zig-zagging live GPS noise while keeping raw coordinates preserved separately.
+ * Lightweight 2D GPS Kalman smoother (cosine-latitude adjusted).
+ * Guards against non-monotonic timestamps and should only receive points
+ * that already passed outlier/accuracy filtering.
  */
 export class GpsKalmanFilter {
   private variance = -1; // negative means uninitialized
@@ -34,10 +35,17 @@ export class GpsKalmanFilter {
     }
 
     const dtSec = (timestampMs - this.timestampMs) / 1000;
-    if (dtSec > 0) {
-      this.variance += dtSec * this.processNoiseMps * this.processNoiseMps;
-      this.timestampMs = timestampMs;
+    // Ignore non-monotonic timestamps instead of corrupting filter state
+    if (dtSec <= 0) {
+      return {
+        lat: this.lat,
+        lng: this.lng,
+        varianceMeters: Math.sqrt(Math.max(1, this.variance)),
+      };
     }
+
+    this.variance += dtSec * this.processNoiseMps * this.processNoiseMps;
+    this.timestampMs = timestampMs;
 
     const gain = this.variance / (this.variance + acc * acc);
     this.lat += gain * (lat - this.lat);

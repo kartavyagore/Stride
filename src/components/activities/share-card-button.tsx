@@ -10,14 +10,16 @@ import {
   formatDateShort,
   formatDistance,
   formatDuration,
+  formatElevation,
   formatPace,
   sportColor,
   sportFullLabel,
 } from "@/utils/format";
 
 /**
- * Generates a sleek 1080×1350 PNG privacy-safe share card directly on HTML5 Canvas.
- * Automatically trims start/end points by privacyRadiusMeters so home locations stay hidden.
+ * Generates a Strava-quality 1080×1350 PNG share card directly on HTML5 Canvas.
+ * Uses cosine-latitude scaling so routes are geographically undistorted & centered,
+ * and never falsely claims privacy trimming when a short route cannot be trimmed.
  */
 export function ShareCardButton({
   activity,
@@ -62,7 +64,7 @@ export function ShareCardButton({
       ctx.fillText("AI", 268, 118);
 
       ctx.fillStyle = "#94A3B8";
-      ctx.font = "500 28px sans-serif";
+      ctx.font = "500 26px sans-serif";
       ctx.fillText(
         `${sportFullLabel(activity.sportType).toUpperCase()}  ·  ${formatDateShort(activity.startedAt).toUpperCase()}`,
         84,
@@ -72,13 +74,31 @@ export function ShareCardButton({
       // Title
       ctx.fillStyle = "#FFFFFF";
       ctx.font = "bold 56px sans-serif";
-      ctx.fillText(activity.title.slice(0, 28), 84, 250);
+      ctx.fillText(activity.title.slice(0, 28), 84, 248);
 
-      // Privacy-trimmed route silhouette
+      // Route Box
+      const boxX = 84;
+      const boxY = 310;
+      const boxW = 912;
+      const boxH = 590;
+
+      ctx.fillStyle = "rgba(15, 23, 42, 0.55)";
+      ctx.strokeStyle = "rgba(255,255,255,0.09)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.roundRect(boxX, boxY, boxW, boxH, 32);
+      ctx.fill();
+      ctx.stroke();
+
+      let didTrim = false;
       if (activity.summaryPolyline) {
         const raw = decodePolyline(activity.summaryPolyline);
-        const safe = trimRouteForPrivacy(raw, privacyRadiusMeters);
-        const pts = safe.coords.length >= 2 ? safe.coords : raw;
+        const safe = privacyRadiusMeters > 0 ? trimRouteForPrivacy(raw, privacyRadiusMeters) : { coords: raw, trimmed: false };
+        // On short walks where trimming removes nearly the whole route, render the real route honestly without claiming trimmed
+        const useTrimmed = safe.trimmed && safe.coords.length >= 2;
+        const pts = useTrimmed ? safe.coords : raw;
+        didTrim = useTrimmed;
+
         if (pts.length >= 2) {
           let minLat = Infinity,
             maxLat = -Infinity,
@@ -90,32 +110,29 @@ export function ShareCardButton({
             if (lng < minLng) minLng = lng;
             if (lng > maxLng) maxLng = lng;
           }
-          const boxX = 84,
-            boxY = 330,
-            boxW = 912,
-            boxH = 560;
-          const latSpan = Math.max(maxLat - minLat, 0.0005);
-          const lngSpan = Math.max(maxLng - minLng, 0.0005);
-          const scale = Math.min((boxW - 96) / lngSpan, (boxH - 96) / latSpan);
-          const offsetX = boxX + (boxW - lngSpan * scale) / 2;
-          const offsetY = boxY + (boxH - latSpan * scale) / 2;
 
-          ctx.strokeStyle = "rgba(255,255,255,0.08)";
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.roundRect(boxX, boxY, boxW, boxH, 32);
-          ctx.stroke();
+          const midLat = (minLat + maxLat) / 2;
+          const cosLat = Math.max(0.2, Math.cos((midLat * Math.PI) / 180));
+          const spanX = Math.max((maxLng - minLng) * cosLat, 0.0002);
+          const spanY = Math.max(maxLat - minLat, 0.0002);
+          const pad = 80;
+          const scale = Math.min((boxW - pad * 2) / spanX, (boxH - pad * 2) / spanY);
+          const drawnW = spanX * scale;
+          const drawnH = spanY * scale;
+          const offsetX = boxX + (boxW - drawnW) / 2;
+          const offsetY = boxY + (boxH - drawnH) / 2;
 
-          const strokeColor = sportColor(activity.sportType);
           const mapPt = ([lat, lng]: [number, number]) => ({
-            x: offsetX + (lng - minLng) * scale,
+            x: offsetX + (lng - minLng) * cosLat * scale,
             y: offsetY + (maxLat - lat) * scale,
           });
+
+          const strokeColor = sportColor(activity.sportType);
 
           // Glow line
           ctx.strokeStyle = strokeColor;
           ctx.globalAlpha = 0.25;
-          ctx.lineWidth = 24;
+          ctx.lineWidth = 26;
           ctx.lineCap = "round";
           ctx.lineJoin = "round";
           ctx.beginPath();
@@ -136,41 +153,70 @@ export function ShareCardButton({
             else ctx.lineTo(c.x, c.y);
           });
           ctx.stroke();
+
+          // Start pin (emerald) & End pin (orange/white)
+          const startC = mapPt(pts[0]);
+          const endC = mapPt(pts[pts.length - 1]);
+          ctx.beginPath();
+          ctx.fillStyle = "#10B981";
+          ctx.strokeStyle = "#0B1120";
+          ctx.lineWidth = 5;
+          ctx.arc(startC.x, startC.y, 13, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.fillStyle = "#EA580C";
+          ctx.strokeStyle = "#FFFFFF";
+          ctx.lineWidth = 5;
+          ctx.arc(endC.x, endC.y, 13, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
         }
       }
 
-      // Metrics Strip
+      // Metrics Strip (2x2 clean grid like Strava)
       const metrics = [
         { label: "DISTANCE", value: formatDistance(activity.distanceMeters, unit), color: "#FFFFFF" },
-        { label: "AVG PACE", value: `${formatPace(activity.avgPaceSecPerKm, unit)}/${unit}`, color: "#10B981" },
         { label: "MOVING TIME", value: formatDuration(activity.movingTimeSec), color: "#FFFFFF" },
+        { label: "AVG PACE", value: `${formatPace(activity.avgPaceSecPerKm, unit)}/${unit}`, color: "#10B981" },
+        { label: "ELEV GAIN", value: formatElevation(activity.elevationGainM, unit), color: "#FFFFFF" },
       ];
 
       metrics.forEach((m, i) => {
-        const x = 84 + i * 316;
+        const col = i % 2;
+        const row = Math.floor(i / 2);
+        const x = 84 + col * 480;
+        const y = 1004 + row * 124;
         ctx.fillStyle = "#94A3B8";
-        ctx.font = "600 24px sans-serif";
-        ctx.fillText(m.label, x, 1020);
+        ctx.font = "600 22px sans-serif";
+        ctx.fillText(m.label, x, y);
         ctx.fillStyle = m.color;
-        ctx.font = "bold 62px sans-serif";
-        ctx.fillText(m.value, x, 1096);
+        ctx.font = "bold 56px sans-serif";
+        ctx.fillText(m.value, x, y + 62);
       });
 
-      // Privacy Footer
+      // Honest Footer
       ctx.fillStyle = "#64748B";
-      ctx.font = "500 24px sans-serif";
-      ctx.fillText(
-        `Privacy-safe route (${privacyRadiusMeters}m start/end trimmed) · Tracked with STRIDE AI`,
-        84,
-        1268
-      );
+      ctx.font = "500 23px sans-serif";
+      const weatherNote = activity.weatherData?.temperatureC !== null && activity.weatherData?.temperatureC !== undefined
+        ? `${activity.weatherData.condition}, ${activity.weatherData.temperatureC}°C · `
+        : "";
+      const trimNote = didTrim
+        ? `Privacy-trimmed (${privacyRadiusMeters}m)`
+        : "Full short route (untrimmed)";
+      ctx.fillText(`${weatherNote}${trimNote} · STRIDE AI`, 84, 1286);
 
       const url = canvas.toDataURL("image/png");
       const link = document.createElement("a");
       link.download = `stride-ai-${activity.id.slice(0, 8)}.png`;
       link.href = url;
       link.click();
-      toast.success("Share card PNG downloaded (privacy-zone trimmed).");
+      toast.success(
+        didTrim
+          ? "Share card PNG downloaded (privacy-zone trimmed)."
+          : "Share card PNG downloaded."
+      );
     } finally {
       setGenerating(false);
     }

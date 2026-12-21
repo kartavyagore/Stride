@@ -252,7 +252,8 @@ export const useTrackingStore = create<TrackingState>((set, get) => ({
       elapsedTimeSec: elapsed,
       activeTimeSec: activeSec,
       pausedTimeSec: totalPausedSec,
-      movingTimeSec: Math.max(s.movingTimeSec, activeSec),
+      // Keep movingTimeSec from actual GPS intervals (do not inflate with wall-clock time while interrupted/stopped)
+      movingTimeSec: s.status === "recording" ? s.movingTimeSec : s.movingTimeSec,
     });
   },
 
