@@ -7,6 +7,7 @@ import {
   Activity,
   BarChart3,
   Bot,
+  Flame,
   Footprints,
   HeartPulse,
   LayoutDashboard,
@@ -14,6 +15,7 @@ import {
   Map as MapIcon,
   Menu,
   Navigation,
+  Repeat2,
   Settings,
   ShieldCheck,
   Target,
@@ -22,6 +24,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { LiveUpdateBanner } from "@/components/dashboard/live-update-banner";
 import { cn } from "@/lib/utils";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { Button } from "@/components/ui/button";
@@ -30,6 +33,8 @@ const SIDEBAR_ITEMS = [
   { href: "/dashboard", label: "Overview", icon: LayoutDashboard },
   { href: "/track", label: "Live Track", icon: Navigation, highlight: true },
   { href: "/routes", label: "Routes Studio", icon: MapIcon },
+  { href: "/heatmap", label: "City Heatmap", icon: Flame },
+  { href: "/segments", label: "Segments", icon: Repeat2 },
   { href: "/activities", label: "Activities", icon: Activity },
   { href: "/analytics", label: "Analytics", icon: BarChart3 },
   { href: "/goals", label: "Goals", icon: Target },
@@ -69,6 +74,7 @@ export function AppShell({
     if (supabase) {
       await supabase.auth.signOut();
     }
+    await fetch("/api/auth/session-mark", { method: "DELETE" }).catch(() => {});
     router.push("/login");
     router.refresh();
   };
@@ -248,6 +254,7 @@ export function AppShell({
           {children}
         </div>
       </main>
+      <LiveUpdateBanner />
 
       {/* Mobile Bottom Navigation */}
       <nav

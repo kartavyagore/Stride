@@ -12,6 +12,7 @@ import {
   CloudUpload,
   Copy,
   Footprints,
+  Ghost,
   HeartPulse,
   Loader2,
   Lock,
@@ -57,7 +58,10 @@ import {
 } from "@/features/gps/native-bg";
 import { getOfflineRoute } from "@/features/routes/offline-db";
 import { computeRouteGuidance } from "@/features/routes/routing";
+import { computeGhostPacerState } from "@/features/routes/segments";
+import { decodePolyline } from "@/features/gps/engine";
 import { announceSplitCue, speakCue } from "@/features/sensors/audio-cues";
+import { triggerHaptic } from "@/features/sensors/haptics";
 import {
   BluetoothHeartRateMonitor,
   isWebBluetoothSupported,
@@ -92,12 +96,14 @@ export function LiveTracker({
   canSyncCloud = true,
   maxHeartRate = 190,
   guideRouteId,
+  ghostActivityId,
 }: {
   unit?: UnitSystem;
   defaultVisibility?: VisibilityLevel;
   canSyncCloud?: boolean;
   maxHeartRate?: number;
   guideRouteId?: string;
+  ghostActivityId?: string;
 }) {
   const router = useRouter();
   const store = useTrackingStore();
@@ -152,6 +158,61 @@ export function LiveTracker({
     name: string;
     geometry: Array<[number, number]>;
   } | null>(null);
+  const [ghostActivity, setGhostActivity] = React.useState<{
+    title: string;
+    distanceMeters: number;
+    movingTimeSec: number;
+    geometry: Array<[number, number]>;
+  } | null>(null);
+
+  // Load Ghost Pacer target activity when `?ghostActivityId=` is provided
+  React.useEffect(() => {
+    if (!ghostActivityId || !canSyncCloud) return;
+    let active = true;
+    void (async () => {
+      try {
+        const res = await fetch(`/api/activities/${encodeURIComponent(ghostActivityId)}`);
+        if (!res.ok || !active) return;
+        const data = await res.json();
+        const act = data.activity;
+        if (!act) return;
+        const geom: Array<[number, number]> =
+          Array.isArray(act.points) && act.points.length >= 2
+            ? act.points
+                .filter((p: { isFilteredOut?: boolean }) => !p.isFilteredOut)
+                .map((p: { lng: number; lat: number }) => [p.lng, p.lat])
+            : act.summaryPolyline
+              ? decodePolyline(act.summaryPolyline).map(([lat, lng]) => [lng, lat])
+              : [];
+        if (geom.length >= 2 && act.movingTimeSec > 0 && active) {
+          setGhostActivity({
+            title: act.title,
+            distanceMeters: Number(act.distanceMeters),
+            movingTimeSec: Number(act.movingTimeSec),
+            geometry: geom,
+          });
+          setGuideRoute((prev) => prev ?? { name: `Ghost: ${act.title}`, geometry: geom });
+          toast.success(`Ghost Pacer loaded: racing "${act.title}"!`);
+        }
+      } catch {
+        // non-fatal
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [ghostActivityId, canSyncCloud]);
+
+  const ghostState = React.useMemo(() => {
+    if (!ghostActivity || store.status === "idle") return null;
+    return computeGhostPacerState({
+      activeTimeSec: store.activeTimeSec,
+      currentDistanceMeters: store.distanceMeters,
+      ghostTotalDistanceMeters: ghostActivity.distanceMeters,
+      ghostTotalMovingTimeSec: ghostActivity.movingTimeSec,
+      ghostGeometry: ghostActivity.geometry,
+    });
+  }, [ghostActivity, store.status, store.activeTimeSec, store.distanceMeters]);
 
   // Load offline or cloud guided route if `?routeId=` was provided from Routes Studio
   React.useEffect(() => {
@@ -617,6 +678,7 @@ export function LiveTracker({
       const completedSplits = Math.floor(nextState.distanceMeters / splitUnitMeters);
       if (completedSplits > lastSplitAnnouncedRef.current) {
         lastSplitAnnouncedRef.current = completedSplits;
+        triggerHaptic("split");
         announceSplitCue({
           splitNumber: completedSplits,
           unit: activeUnit,
@@ -769,6 +831,7 @@ export function LiveTracker({
     const snap = useTrackingStore.getState().getSnapshot();
     if (snap) await saveLocalSession(snap);
     startGpsWatch();
+    triggerHaptic("start");
     speakCue(`Starting ${store.sportType}`, audioCues);
     toast.success(`Tracking ${store.sportType} — acquiring GPS signal...`);
   };
@@ -776,6 +839,7 @@ export function LiveTracker({
   const handlePause = async () => {
     store.pauseSession(Date.now());
     stopGpsWatch();
+    triggerHaptic("pause");
     speakCue("Workout paused", audioCues);
     const snap = useTrackingStore.getState().getSnapshot();
     if (snap) await saveLocalSession(snap);
@@ -785,6 +849,7 @@ export function LiveTracker({
   const handleResume = async () => {
     autoPausedRef.current = false;
     store.resumeSession(Date.now());
+    triggerHaptic("resume");
     speakCue("Workout resumed", audioCues);
     const snap = useTrackingStore.getState().getSnapshot();
     if (snap) await saveLocalSession(snap);
@@ -853,6 +918,7 @@ export function LiveTracker({
       setBeaconToken(null);
 
       await deleteLocalSession(s.sessionId);
+      triggerHaptic("finish");
       store.reset();
       setShowSaveModal(false);
       toast.success("Activity saved with weather & debrief! Opening details...");
@@ -1131,10 +1197,32 @@ export function LiveTracker({
         </div>
       )}
 
+      {/* Live Ghost Pacer Delta HUD */}
+      {ghostActivity && ghostState && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+            ghostState.deltaMeters >= 0
+              ? "border-accent/45 bg-accent/10 text-emerald-100"
+              : "border-warning/45 bg-warning/10 text-amber-100"
+          }`}
+        >
+          <span className="flex items-center gap-2 font-semibold">
+            <Ghost className="h-4 w-4 text-violet-300" />
+            vs {ghostActivity.title}
+          </span>
+          <span className="font-bold tabular-nums">
+            {ghostState.deltaMeters >= 0
+              ? `+${ghostState.deltaMeters} m AHEAD (${Math.abs(ghostState.deltaSeconds)}s)`
+              : `${ghostState.deltaMeters} m BEHIND (${Math.abs(ghostState.deltaSeconds)}s)`}
+          </span>
+        </div>
+      )}
+
       {/* Live MapLibre Map */}
       <RouteMap
         coordinates={store.acceptedCoords}
         guideCoordinates={guideRoute?.geometry ?? []}
+        ghostMarker={ghostState?.ghostPosition ?? null}
         activeMarker={store.lastPoint ? [store.lastPoint.lng, store.lastPoint.lat] : null}
         followUser={store.status === "recording"}
         className="h-[290px] w-full border border-border-strong sm:h-[340px]"

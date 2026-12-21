@@ -10,9 +10,9 @@ export const metadata = {
 export default async function TrackPage({
   searchParams,
 }: {
-  searchParams: Promise<{ routeId?: string }>;
+  searchParams: Promise<{ routeId?: string; ghostActivityId?: string }>;
 }) {
-  const { routeId } = await searchParams;
+  const { routeId, ghostActivityId } = await searchParams;
   const configured = isSupabaseConfigured();
   let unit: "km" | "mi" = "km";
   let defaultVisibility: "public" | "followers" | "private" = "followers";
@@ -47,6 +47,7 @@ export default async function TrackPage({
         canSyncCloud={configured}
         maxHeartRate={maxHeartRate}
         guideRouteId={routeId}
+        ghostActivityId={ghostActivityId}
       />
     </div>
   );

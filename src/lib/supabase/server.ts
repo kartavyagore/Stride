@@ -7,6 +7,7 @@ import {
   getSupabaseUrl,
   isSupabaseConfigured,
 } from "@/lib/env";
+import { withPersistentSessionCookie } from "@/lib/supabase/cookie-options";
 
 export async function createSupabaseServerClient() {
   if (!isSupabaseConfigured()) {
@@ -26,7 +27,7 @@ export async function createSupabaseServerClient() {
         setAll(cookiesToSet) {
           try {
             cookiesToSet.forEach(({ name, value, options }) =>
-              cookieStore.set(name, value, options)
+              cookieStore.set(name, value, withPersistentSessionCookie(value, options))
             );
           } catch {
             // Ignored when called from a Server Component where cookies are read-only

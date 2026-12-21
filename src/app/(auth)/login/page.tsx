@@ -20,8 +20,10 @@ type LoginFormValues = z.infer<typeof loginSchema>;
 function LoginFormInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const nextPath = searchParams.get("next") || "/dashboard";
+  const rawNext = searchParams.get("next") || "/dashboard";
+  const nextPath = rawNext.startsWith("/") && !rawNext.startsWith("//") ? rawNext : "/dashboard";
   const callbackError = searchParams.get("error");
+  const sessionReason = searchParams.get("reason");
   const configured = isSupabaseConfigured();
   const [googleLoading, setGoogleLoading] = React.useState(false);
 
@@ -50,8 +52,11 @@ function LoginFormInner() {
       return;
     }
 
-    toast.success("Signed in successfully.");
-    router.push(nextPath.startsWith("/") ? nextPath : "/dashboard");
+    // Stamp fresh 7-day persistent login clock on the server
+    await fetch("/api/auth/session-mark", { method: "POST" }).catch(() => {});
+
+    toast.success("Signed in — stays logged in for 7 days.");
+    router.push(nextPath);
     router.refresh();
   };
 
@@ -97,6 +102,13 @@ function LoginFormInner() {
                 to enable live authentication and cloud sync.
               </p>
             </div>
+          </div>
+        )}
+
+        {sessionReason === "session_expired" && (
+          <div className="rounded-xl border border-warning/40 bg-warning/10 p-3 text-xs text-amber-200">
+            Your 7-day login session expired automatically for security. Sign in to
+            stay logged in for the next 7 days.
           </div>
         )}
 

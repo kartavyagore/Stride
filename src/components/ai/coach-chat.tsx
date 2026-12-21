@@ -3,16 +3,17 @@
 import * as React from "react";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
-import { AlertCircle, Bot, Loader2, MessageSquarePlus, Send, Sparkles, User, Wrench } from "lucide-react";
+import { AlertCircle, Bot, Loader2, MessageSquarePlus, Send, Sparkles, User } from "lucide-react";
+import { CoachMarkdown, CoachToolCard } from "@/components/ai/coach-tool-cards";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 
 const SUGGESTIONS = [
-  "Give me a detailed report of my last 4 weeks of training.",
+  "How is my Fitness Score, readiness, and fatigue right now?",
+  "Give me a visual weekly report with my goal progress.",
   "Compare my walking vs running distance and average pace.",
-  "What are my current personal records and biggest gaps?",
   "Build a realistic 4-week plan based on my recent baseline.",
 ];
 
@@ -212,22 +213,28 @@ export function CoachChat({
                 >
                   {msg.parts.map((part, idx) => {
                     if (part.type === "text") {
-                      return (
+                      return msg.role === "user" ? (
                         <div key={idx} className="whitespace-pre-wrap">
                           {part.text}
                         </div>
+                      ) : (
+                        <CoachMarkdown key={idx} text={part.text} />
                       );
                     }
                     if (part.type.startsWith("tool-")) {
-                      const toolName = part.type.replace("tool-", "");
+                      const toolPart = part as {
+                        type: string;
+                        state?: string;
+                        output?: unknown;
+                      };
+                      const toolName = toolPart.type.replace("tool-", "");
                       return (
-                        <div
+                        <CoachToolCard
                           key={idx}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-info/30 bg-info/10 px-2.5 py-1 text-[11px] text-sky-300"
-                        >
-                          <Wrench className="h-3 w-3" />
-                          Queried <code>{toolName}</code>
-                        </div>
+                          toolName={toolName}
+                          state={toolPart.state}
+                          output={toolPart.output}
+                        />
                       );
                     }
                     return null;

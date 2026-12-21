@@ -11,6 +11,8 @@ export interface RouteMapProps {
   coordinates: Array<[number, number]>;
   /** Optional dashed cyan guide route (used for live on-route guidance) */
   guideCoordinates?: Array<[number, number]>;
+  /** Optional Live Ghost Pacer moving dot ([lng, lat]) */
+  ghostMarker?: [number, number] | null;
   /** Optional current live/replay marker position [lng, lat] */
   activeMarker?: [number, number] | null;
   /** Optional highlight prefix index for route replay */
@@ -28,6 +30,7 @@ export interface RouteMapProps {
 export function RouteMap({
   coordinates,
   guideCoordinates = [],
+  ghostMarker = null,
   activeMarker = null,
   replayIndex = null,
   onMapClick,
@@ -40,6 +43,7 @@ export function RouteMap({
   const mapRef = React.useRef<MapLibreMap | null>(null);
   const libRef = React.useRef<typeof import("maplibre-gl") | null>(null);
   const activeMarkerRef = React.useRef<Marker | null>(null);
+  const ghostMarkerRef = React.useRef<Marker | null>(null);
   const startMarkerRef = React.useRef<Marker | null>(null);
   const endMarkerRef = React.useRef<Marker | null>(null);
   const onMapClickRef = React.useRef(onMapClick);
@@ -169,9 +173,11 @@ export function RouteMap({
     return () => {
       disposed = true;
       activeMarkerRef.current?.remove();
+      ghostMarkerRef.current?.remove();
       startMarkerRef.current?.remove();
       endMarkerRef.current?.remove();
       activeMarkerRef.current = null;
+      ghostMarkerRef.current = null;
       startMarkerRef.current = null;
       endMarkerRef.current = null;
       map?.remove();
@@ -300,6 +306,22 @@ export function RouteMap({
       activeMarkerRef.current = null;
     }
 
+    if (ghostMarker) {
+      if (!ghostMarkerRef.current) {
+        const el = document.createElement("div");
+        el.className =
+          "h-4 w-4 rounded-full bg-violet-400 border-2 border-white shadow-[0_0_0_6px_rgba(167,139,250,0.3)]";
+        ghostMarkerRef.current = new maplibregl.Marker({ element: el })
+          .setLngLat(ghostMarker)
+          .addTo(map);
+      } else {
+        ghostMarkerRef.current.setLngLat(ghostMarker);
+      }
+    } else if (ghostMarkerRef.current) {
+      ghostMarkerRef.current.remove();
+      ghostMarkerRef.current = null;
+    }
+
     if (followUser && markerPos) {
       map.easeTo({ center: markerPos, zoom: Math.max(map.getZoom(), 15), duration: 400 });
     } else if (!followUser && pinSource.length >= 2 && replayIndex === null && !onMapClickRef.current) {
@@ -307,7 +329,7 @@ export function RouteMap({
       for (const c of pinSource) bounds.extend(c);
       map.fitBounds(bounds, { padding: 48, maxZoom: 16, duration: 500 });
     }
-  }, [coordinates, guideCoordinates, activeMarker, replayIndex, followUser, mapReady]);
+  }, [coordinates, guideCoordinates, ghostMarker, activeMarker, replayIndex, followUser, mapReady]);
 
   if (mapError) {
     return (

@@ -1,3 +1,4 @@
+import { startOfMonth, startOfWeek, startOfYear } from "date-fns";
 import { tool } from "ai";
 import { z } from "zod";
 import {
@@ -5,6 +6,9 @@ import {
   compareWalkingVsRunning,
   computeConsistency,
 } from "@/features/analytics/engine";
+import { computeFitnessScoreSeries } from "@/features/analytics/effort-score";
+import { computeFitnessFatigueSeries } from "@/features/analytics/sports-science";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
 import {
   getActivityDetail,
   listPersonalRecords,
@@ -249,6 +253,121 @@ export function buildCoachTools(userId: string) {
           },
           guidance:
             "Keep weekly distance progression <= 10% above baseline and explicitly mark suggested training paces and target durations as ESTIMATED.",
+        };
+      },
+    }),
+
+    getReadinessAndLoad: tool({
+      description:
+        "Retrieve morning readiness check-ins (sleep, resting HR, energy, soreness, mood), Mi Band 3 / Zepp Life daily steps/HR/sleep, Fitness Score, and CTL/ATL/TSB/ACWR training load.",
+      inputSchema: z.object({}),
+      execute: async () => {
+        const supabase = await createSupabaseServerClient();
+        const activities = await listUserActivities(userId, { limit: 200 });
+        const load = computeFitnessFatigueSeries(activities, 42);
+        const fitness = computeFitnessScoreSeries(activities, 42);
+
+        let latestCheckin = null;
+        let latestBandHealth = null;
+        if (supabase) {
+          const [{ data: checkins }, { data: health }] = await Promise.all([
+            supabase
+              .from("readiness_checkins")
+              .select("checkin_date, sleep_hours, resting_heart_rate, mood, soreness, energy")
+              .eq("user_id", userId)
+              .order("checkin_date", { ascending: false })
+              .limit(1),
+            supabase
+              .from("health_metrics_daily")
+              .select("metric_date, steps, active_calories, avg_heart_rate, min_heart_rate, max_heart_rate, deep_sleep_min, light_sleep_min")
+              .eq("user_id", userId)
+              .order("metric_date", { ascending: false })
+              .limit(1),
+          ]);
+          latestCheckin = checkins?.[0] ?? null;
+          latestBandHealth = health?.[0] ?? null;
+        }
+
+        return {
+          provenance: "calculated_and_measured",
+          fitnessScore: fitness.currentScore,
+          fitnessDelta7d: fitness.delta7d,
+          ctl: load.currentCtl,
+          atl: load.currentAtl,
+          tsb: load.currentTsb,
+          acwr: load.acwr,
+          riskStatus: load.riskStatus,
+          latestCheckin,
+          latestBandHealth,
+        };
+      },
+    }),
+
+    getGoalsProgress: tool({
+      description:
+        "Check all active custom weekly, monthly, and yearly fitness goals and their real progress percentage.",
+      inputSchema: z.object({}),
+      execute: async () => {
+        const supabase = await createSupabaseServerClient();
+        if (!supabase) return { goals: [] };
+        const [{ data: goals }, activities] = await Promise.all([
+          supabase.from("user_goals").select("*").eq("user_id", userId).eq("is_active", true),
+          listUserActivities(userId, { limit: 250 }),
+        ]);
+
+        const now = new Date();
+        const weekStart = startOfWeek(now, { weekStartsOn: 1 }).getTime();
+        const monthStart = startOfMonth(now).getTime();
+        const yearStart = startOfYear(now).getTime();
+
+        return {
+          goals: (goals ?? []).map((g) => {
+            const startMs = g.period === "weekly" ? weekStart : g.period === "monthly" ? monthStart : yearStart;
+            const matching = activities.filter(
+              (a) => a.status !== "discarded" && (!g.sport_type || a.sportType === g.sport_type) && Date.parse(a.startedAt) >= startMs
+            );
+            const current =
+              g.goal_type === "distance"
+                ? matching.reduce((s, a) => s + a.distanceMeters / 1000, 0)
+                : g.goal_type === "duration"
+                  ? matching.reduce((s, a) => s + a.movingTimeSec / 60, 0)
+                  : g.goal_type === "elevation"
+                    ? matching.reduce((s, a) => s + a.elevationGainM, 0)
+                    : matching.length;
+            return {
+              id: g.id,
+              title: g.title,
+              period: g.period,
+              targetValue: Number(g.target_value),
+              currentValue: Number(current.toFixed(1)),
+              unit: g.unit,
+              progressPct: Math.min(100, Math.round((current / Number(g.target_value)) * 100)),
+            };
+          }),
+        };
+      },
+    }),
+
+    getGearStatus: tool({
+      description: "Fetch the athlete's tracked shoes and bikes with mileage wear vs replacement threshold.",
+      inputSchema: z.object({}),
+      execute: async () => {
+        const supabase = await createSupabaseServerClient();
+        if (!supabase) return { gear: [] };
+        const { data } = await supabase
+          .from("gear_items")
+          .select("id, name, brand, category, total_distance_meters, max_distance_meters, is_retired")
+          .eq("user_id", userId)
+          .eq("is_retired", false);
+        return {
+          gear: (data ?? []).map((g) => ({
+            name: g.name,
+            brand: g.brand,
+            category: g.category,
+            distanceKm: Number((Number(g.total_distance_meters) / 1000).toFixed(1)),
+            maxKm: Number((Number(g.max_distance_meters) / 1000).toFixed(0)),
+            wearPct: Math.min(100, Math.round((Number(g.total_distance_meters) / Math.max(1, Number(g.max_distance_meters))) * 100)),
+          })),
         };
       },
     }),

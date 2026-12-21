@@ -1,4 +1,8 @@
 import { NextResponse } from "next/server";
+import {
+  getSessionStartCookieOptions,
+  SESSION_START_COOKIE,
+} from "@/lib/supabase/cookie-options";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 
 export async function GET(request: Request) {
@@ -12,7 +16,14 @@ export async function GET(request: Request) {
     if (supabase) {
       const { error } = await supabase.auth.exchangeCodeForSession(code);
       if (!error) {
-        return NextResponse.redirect(`${origin}${safeNext}`);
+        const res = NextResponse.redirect(`${origin}${safeNext}`);
+        // Start fresh 7-day persistent login clock on OAuth / email confirm login
+        res.cookies.set(
+          SESSION_START_COOKIE,
+          String(Date.now()),
+          getSessionStartCookieOptions()
+        );
+        return res;
       }
     }
   }

@@ -53,6 +53,7 @@ export default function SignupPage() {
     }
 
     if (data.session) {
+      await fetch("/api/auth/session-mark", { method: "POST" }).catch(() => {});
       toast.success("Account created! Welcome to STRIDE AI.");
       router.push("/dashboard");
       router.refresh();
