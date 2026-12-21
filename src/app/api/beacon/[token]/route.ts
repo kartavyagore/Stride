@@ -31,6 +31,7 @@ export async function GET(
   }
 
   const expired = Date.parse(String(beacon.expires_at)) < Date.now();
+  const isActive = Boolean(beacon.is_active) && !expired;
   const profile = beacon.profiles as unknown as { display_name?: string } | null;
 
   return NextResponse.json({
@@ -38,15 +39,16 @@ export async function GET(
       athleteName: profile?.display_name || "Athlete",
       title: String(beacon.title),
       sportType: String(beacon.sport_type),
-      isActive: Boolean(beacon.is_active) && !expired,
+      isActive,
       expired,
-      lastLat: beacon.last_lat,
-      lastLng: beacon.last_lng,
+      // Privacy hardening: strip exact live coordinates once stopped or expired
+      lastLat: isActive ? beacon.last_lat : null,
+      lastLng: isActive ? beacon.last_lng : null,
       distanceMeters: Number(beacon.last_distance_meters ?? 0),
       elapsedSec: Number(beacon.last_elapsed_sec ?? 0),
       paceSecPerKm: beacon.last_pace_sec_per_km !== null ? Number(beacon.last_pace_sec_per_km) : null,
-      heartRate: beacon.last_heart_rate !== null ? Number(beacon.last_heart_rate) : null,
-      trailCoords: Array.isArray(beacon.trail_coords) ? beacon.trail_coords : [],
+      heartRate: isActive && beacon.last_heart_rate !== null ? Number(beacon.last_heart_rate) : null,
+      trailCoords: isActive && Array.isArray(beacon.trail_coords) ? beacon.trail_coords : [],
       lastUpdatedAt: String(beacon.last_updated_at),
       expiresAt: String(beacon.expires_at),
     },

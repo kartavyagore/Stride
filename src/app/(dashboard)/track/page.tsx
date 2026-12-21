@@ -7,7 +7,12 @@ export const metadata = {
   title: "Live GPS Tracker",
 };
 
-export default async function TrackPage() {
+export default async function TrackPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ routeId?: string }>;
+}) {
+  const { routeId } = await searchParams;
   const configured = isSupabaseConfigured();
   let unit: "km" | "mi" = "km";
   let defaultVisibility: "public" | "followers" | "private" = "followers";
@@ -32,8 +37,7 @@ export default async function TrackPage() {
           Live GPS Tracker
         </h1>
         <p className="text-sm text-muted-foreground">
-          Real browser geolocation with Mi Band 3 / BLE heart rate, Kalman smoothing,
-          audio split cues, safety beacon, and offline queue.
+          Native locked-screen GPS in the Android APK · Offline route guidance · BLE HR · Safety beacon.
         </p>
       </div>
 
@@ -42,6 +46,7 @@ export default async function TrackPage() {
         defaultVisibility={defaultVisibility}
         canSyncCloud={configured}
         maxHeartRate={maxHeartRate}
+        guideRouteId={routeId}
       />
     </div>
   );

@@ -55,6 +55,8 @@ import {
   startNativeBackgroundGps,
   stopNativeBackgroundGps,
 } from "@/features/gps/native-bg";
+import { getOfflineRoute } from "@/features/routes/offline-db";
+import { computeRouteGuidance } from "@/features/routes/routing";
 import { announceSplitCue, speakCue } from "@/features/sensors/audio-cues";
 import {
   BluetoothHeartRateMonitor,
@@ -89,11 +91,13 @@ export function LiveTracker({
   defaultVisibility = "followers",
   canSyncCloud = true,
   maxHeartRate = 190,
+  guideRouteId,
 }: {
   unit?: UnitSystem;
   defaultVisibility?: VisibilityLevel;
   canSyncCloud?: boolean;
   maxHeartRate?: number;
+  guideRouteId?: string;
 }) {
   const router = useRouter();
   const store = useTrackingStore();
@@ -144,6 +148,45 @@ export function LiveTracker({
   const [beaconEnabled, setBeaconEnabled] = React.useState(false);
   const [pocketMode, setPocketMode] = React.useState(false);
   const [wakeLockActive, setWakeLockActive] = React.useState(false);
+  const [guideRoute, setGuideRoute] = React.useState<{
+    name: string;
+    geometry: Array<[number, number]>;
+  } | null>(null);
+
+  // Load offline or cloud guided route if `?routeId=` was provided from Routes Studio
+  React.useEffect(() => {
+    if (!guideRouteId) return;
+    let active = true;
+    void (async () => {
+      const offline = await getOfflineRoute(guideRouteId);
+      if (offline && active) {
+        setGuideRoute({ name: offline.name, geometry: offline.geometry });
+        toast.success(`Loaded offline guide route: ${offline.name}`);
+        return;
+      }
+      if (!canSyncCloud) return;
+      try {
+        const res = await fetch(`/api/routes/${encodeURIComponent(guideRouteId)}`);
+        if (res.ok && active) {
+          const data = await res.json();
+          if (data.route?.geometry) {
+            setGuideRoute({ name: data.route.name, geometry: data.route.geometry });
+            toast.success(`Loaded guide route: ${data.route.name}`);
+          }
+        }
+      } catch {
+        // non-fatal offline
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [guideRouteId, canSyncCloud]);
+
+  const guidance = React.useMemo(() => {
+    if (!guideRoute || !store.lastPoint) return null;
+    return computeRouteGuidance(store.lastPoint.lat, store.lastPoint.lng, guideRoute.geometry);
+  }, [guideRoute, store.lastPoint]);
 
   // Live refs so watchPosition never reads stale closure values when toggled mid-workout
   const audioCuesRef = React.useRef(audioCues);
@@ -1066,9 +1109,32 @@ export function LiveTracker({
         </div>
       )}
 
+      {/* Live Route Guidance Banner */}
+      {guideRoute && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+            guidance?.isOffRoute
+              ? "border-destructive/50 bg-destructive/15 text-red-200"
+              : "border-info/40 bg-info/10 text-sky-200"
+          }`}
+        >
+          <span className="font-semibold">
+            {guidance?.isOffRoute
+              ? `Off route by ${guidance.distanceOffRouteMeters} m!`
+              : `Guiding: ${guideRoute.name}`}
+          </span>
+          {guidance && (
+            <span className="tabular-nums">
+              {(guidance.remainingDistanceMeters / 1000).toFixed(2)} km remaining
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Live MapLibre Map */}
       <RouteMap
         coordinates={store.acceptedCoords}
+        guideCoordinates={guideRoute?.geometry ?? []}
         activeMarker={store.lastPoint ? [store.lastPoint.lng, store.lastPoint.lat] : null}
         followUser={store.status === "recording"}
         className="h-[290px] w-full border border-border-strong sm:h-[340px]"

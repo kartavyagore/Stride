@@ -35,6 +35,10 @@ import {
 import { toast } from "sonner";
 import { ShareCardButton } from "@/components/activities/share-card-button";
 import { RouteMap } from "@/components/maps/route-map";
+import {
+  computePacingConsistency,
+  computeRelativeEffort,
+} from "@/features/analytics/effort-score";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -645,6 +649,22 @@ export function ActivityDetailView({
                 label: "GPS Quality Score",
                 value: activity.gpsQualityScore !== null ? `${activity.gpsQualityScore} / 100` : "—",
                 tag: "Signal health",
+              },
+              {
+                label: "Relative Effort",
+                value: (() => {
+                  const eff = computeRelativeEffort(activity);
+                  return `${eff.score} (${eff.label})`;
+                })(),
+                tag: computeRelativeEffort(activity).method,
+              },
+              {
+                label: "Pacing Consistency",
+                value: (() => {
+                  const pc = computePacingConsistency(activity.splits);
+                  return pc !== null ? `${pc} / 100` : "—";
+                })(),
+                tag: "Split CV%",
               },
               {
                 label: "Recording Source",

@@ -1,5 +1,6 @@
 "use client";
 
+import * as React from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -10,11 +11,16 @@ import {
   HeartPulse,
   LayoutDashboard,
   LogOut,
+  Map as MapIcon,
+  Menu,
   Navigation,
   Settings,
+  ShieldCheck,
+  Target,
   Trophy,
   Upload,
   Users,
+  X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
@@ -23,11 +29,14 @@ import { Button } from "@/components/ui/button";
 const SIDEBAR_ITEMS = [
   { href: "/dashboard", label: "Overview", icon: LayoutDashboard },
   { href: "/track", label: "Live Track", icon: Navigation, highlight: true },
+  { href: "/routes", label: "Routes Studio", icon: MapIcon },
   { href: "/activities", label: "Activities", icon: Activity },
   { href: "/analytics", label: "Analytics", icon: BarChart3 },
+  { href: "/goals", label: "Goals", icon: Target },
   { href: "/readiness", label: "Readiness", icon: HeartPulse },
   { href: "/coach", label: "AI Coach", icon: Bot },
   { href: "/gear", label: "Gear", icon: Footprints },
+  { href: "/safety", label: "Safety & SOS", icon: ShieldCheck },
   { href: "/social", label: "Community", icon: Users },
   { href: "/challenges", label: "Challenges", icon: Trophy },
   { href: "/integrations", label: "Import & Sync", icon: Upload },
@@ -53,6 +62,7 @@ export function AppShell({
 }) {
   const pathname = usePathname();
   const router = useRouter();
+  const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
 
   const handleSignOut = async () => {
     const supabase = createSupabaseBrowserClient();
@@ -143,7 +153,7 @@ export function AppShell({
       </aside>
 
       {/* Mobile Top Header */}
-      <header className="pt-safe sticky top-0 z-20 flex h-14 items-center justify-between border-b border-border bg-surface/90 px-4 backdrop-blur-md lg:hidden">
+      <header className="pt-safe sticky top-0 z-20 flex min-h-14 items-center justify-between border-b border-border bg-surface/90 px-4 py-2 backdrop-blur-md lg:hidden">
         <Link href="/dashboard" className="flex items-center gap-2">
           <span className="font-display text-xl font-bold tracking-wide text-white">
             STRIDE <span className="text-primary">AI</span>
@@ -151,28 +161,86 @@ export function AppShell({
         </Link>
         <div className="flex items-center gap-1">
           <Link
-            href="/social"
-            className="flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground hover:bg-card hover:text-foreground"
-            aria-label="Community feed"
+            href="/routes"
+            className="flex h-10 w-10 items-center justify-center rounded-xl text-muted-foreground hover:bg-card hover:text-foreground"
+            aria-label="Routes Studio"
           >
-            <Users className="h-4 w-4" />
+            <MapIcon className="h-4 w-4" />
           </Link>
           <Link
-            href="/integrations"
-            className="flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground hover:bg-card hover:text-foreground"
-            aria-label="Import routes"
+            href="/safety"
+            className="flex h-10 w-10 items-center justify-center rounded-xl text-muted-foreground hover:bg-card hover:text-foreground"
+            aria-label="Safety and SOS"
           >
-            <Upload className="h-4 w-4" />
+            <ShieldCheck className="h-4 w-4" />
           </Link>
-          <Link
-            href="/settings"
-            className="flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground hover:bg-card hover:text-foreground"
-            aria-label="Settings"
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            className="flex h-10 w-10 items-center justify-center rounded-xl text-foreground hover:bg-card"
+            aria-label="Open menu"
           >
-            <Settings className="h-4 w-4" />
-          </Link>
+            <Menu className="h-5 w-5" />
+          </button>
         </div>
       </header>
+
+      {/* Mobile Full Navigation Drawer (gives 1-tap access to Readiness, Gear, Goals, Challenges, Sign Out) */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-sm lg:hidden" role="dialog" aria-modal="true" aria-label="Navigation menu">
+          <div className="flex h-full w-72 flex-col border-l border-border-strong bg-surface p-4 pt-safe">
+            <div className="flex items-center justify-between border-b border-border pb-3">
+              <span className="font-display text-xl font-bold text-white">
+                STRIDE <span className="text-primary">AI</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                className="flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground hover:bg-card hover:text-white"
+                aria-label="Close menu"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <nav className="mt-3 flex-1 space-y-1 overflow-y-auto">
+              {SIDEBAR_ITEMS.map((item) => {
+                const active =
+                  pathname === item.href ||
+                  (item.href !== "/dashboard" && pathname.startsWith(`${item.href}/`));
+                const Icon = item.icon;
+                return (
+                  <Link
+                    key={item.href}
+                    href={item.href}
+                    onClick={() => setMobileMenuOpen(false)}
+                    className={cn(
+                      "flex min-h-[44px] items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium",
+                      active ? "bg-primary text-white" : "text-muted-foreground hover:bg-card hover:text-foreground"
+                    )}
+                  >
+                    <Icon className="h-4 w-4" />
+                    <span>{item.label}</span>
+                  </Link>
+                );
+              })}
+            </nav>
+            <div className="border-t border-border pt-3">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  void handleSignOut();
+                }}
+                className="w-full justify-start text-red-400 hover:bg-destructive/10"
+              >
+                <LogOut className="h-4 w-4" />
+                Sign out
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Main Content */}
       <main className="min-h-screen pb-24 lg:pb-8 lg:pl-64">

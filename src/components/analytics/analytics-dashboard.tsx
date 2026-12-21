@@ -20,6 +20,10 @@ import {
   computeConsistency,
   type AnalyticsGranularity,
 } from "@/features/analytics/engine";
+import {
+  buildTrainingHeatmap,
+  computeFitnessScoreSeries,
+} from "@/features/analytics/effort-score";
 import type { ActivitySummary, PersonalRecord, UnitSystem } from "@/types/domain";
 import {
   formatDateShort,
@@ -70,6 +74,8 @@ export function AnalyticsDashboard({
 
   const consistency = React.useMemo(() => computeConsistency(activities), [activities]);
   const wvr = React.useMemo(() => compareWalkingVsRunning(activities), [activities]);
+  const fitnessScore = React.useMemo(() => computeFitnessScoreSeries(activities, 42), [activities]);
+  const heatmap = React.useMemo(() => buildTrainingHeatmap(activities, 12), [activities]);
 
   return (
     <div className="space-y-6">
@@ -142,6 +148,104 @@ export function AnalyticsDashboard({
               )}
             </p>
             <p className="mt-1 text-xs text-muted-foreground">{activities.length} activities</p>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Fitness Score & 12-Week Unified Training History Heatmap */}
+      <div className="grid gap-6 lg:grid-cols-12">
+        <Card className="lg:col-span-7 border-primary/35">
+          <CardHeader className="flex flex-row items-center justify-between pb-2">
+            <div>
+              <CardTitle className="font-display text-2xl uppercase">
+                Fitness Score Over Time
+              </CardTitle>
+              <p className="text-xs text-muted-foreground">
+                Exponentially weighted 42-day score from Relative Effort across all sports
+              </p>
+            </div>
+            <div className="text-right">
+              <p className="metric-value text-4xl font-bold text-primary">
+                {fitnessScore.currentScore}
+              </p>
+              <p
+                className={`text-xs font-semibold ${
+                  fitnessScore.delta7d >= 0 ? "text-accent" : "text-warning"
+                }`}
+              >
+                {fitnessScore.delta7d >= 0 ? "+" : ""}
+                {fitnessScore.delta7d} vs 7d ago
+              </p>
+            </div>
+          </CardHeader>
+          <CardContent>
+            <div className="h-52 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={fitnessScore.series}>
+                  <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
+                  <XAxis dataKey="label" stroke="#94A3B8" fontSize={11} />
+                  <YAxis stroke="#94A3B8" fontSize={11} />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: "#141D2F",
+                      border: "1px solid rgba(255,255,255,0.12)",
+                      borderRadius: "10px",
+                      fontSize: "12px",
+                    }}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="fitnessScore"
+                    name="Fitness Score"
+                    stroke="#EA580C"
+                    strokeWidth={2.5}
+                    dot={false}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="lg:col-span-5">
+          <CardHeader className="pb-2">
+            <CardTitle className="font-display text-2xl uppercase">
+              12-Week Training History
+            </CardTitle>
+            <p className="text-xs text-muted-foreground">
+              Daily Relative Effort heatmap across all activities
+            </p>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="grid grid-cols-12 gap-1.5" aria-label="12-week training heatmap">
+              {heatmap.map((cell) => {
+                const bg =
+                  cell.level === 0
+                    ? "bg-surface border-border"
+                    : cell.level === 1
+                      ? "bg-emerald-900/70 border-emerald-700/50"
+                      : cell.level === 2
+                        ? "bg-emerald-600/80 border-emerald-500/60"
+                        : cell.level === 3
+                          ? "bg-orange-600/85 border-orange-500/70"
+                          : "bg-primary border-orange-300/80";
+                return (
+                  <div
+                    key={cell.date}
+                    title={`${cell.date}: ${cell.count} session(s), ${(cell.distanceMeters / 1000).toFixed(1)} km, Effort ${cell.effort}`}
+                    className={`aspect-square rounded-sm border ${bg}`}
+                  />
+                );
+              })}
+            </div>
+            <div className="flex items-center justify-end gap-1.5 text-[10px] text-muted-foreground">
+              <span>Rest</span>
+              <span className="h-3 w-3 rounded-sm bg-emerald-900/70" />
+              <span className="h-3 w-3 rounded-sm bg-emerald-600/80" />
+              <span className="h-3 w-3 rounded-sm bg-orange-600/85" />
+              <span className="h-3 w-3 rounded-sm bg-primary" />
+              <span>Peak</span>
+            </div>
           </CardContent>
         </Card>
       </div>

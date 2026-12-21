@@ -7,12 +7,16 @@ import { getMapStyleUrl } from "@/lib/env";
 import { cn } from "@/lib/utils";
 
 export interface RouteMapProps {
-  /** Route coordinates in GeoJSON [lng, lat] order */
+  /** Primary route coordinates in GeoJSON [lng, lat] order */
   coordinates: Array<[number, number]>;
+  /** Optional dashed cyan guide route (used for live on-route guidance) */
+  guideCoordinates?: Array<[number, number]>;
   /** Optional current live/replay marker position [lng, lat] */
   activeMarker?: [number, number] | null;
   /** Optional highlight prefix index for route replay */
   replayIndex?: number | null;
+  /** Optional click callback for interactive route drawing ([lng, lat]) */
+  onMapClick?: (lngLat: [number, number]) => void;
   /** Line accent color */
   color?: string;
   /** Center map automatically on updates */
@@ -23,8 +27,10 @@ export interface RouteMapProps {
 
 export function RouteMap({
   coordinates,
+  guideCoordinates = [],
   activeMarker = null,
   replayIndex = null,
+  onMapClick,
   color = "#EA580C",
   followUser = false,
   className,
@@ -32,11 +38,17 @@ export function RouteMap({
 }: RouteMapProps) {
   const containerRef = React.useRef<HTMLDivElement | null>(null);
   const mapRef = React.useRef<MapLibreMap | null>(null);
+  const libRef = React.useRef<typeof import("maplibre-gl") | null>(null);
   const activeMarkerRef = React.useRef<Marker | null>(null);
   const startMarkerRef = React.useRef<Marker | null>(null);
   const endMarkerRef = React.useRef<Marker | null>(null);
+  const onMapClickRef = React.useRef(onMapClick);
   const [mapReady, setMapReady] = React.useState(false);
   const [mapError, setMapError] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    onMapClickRef.current = onMapClick;
+  }, [onMapClick]);
 
   React.useEffect(() => {
     let disposed = false;
@@ -46,11 +58,13 @@ export function RouteMap({
       if (!containerRef.current) return;
       try {
         const maplibregl = (await import("maplibre-gl")).default;
+        libRef.current = maplibregl;
         if (disposed || !containerRef.current) return;
 
+        const seedCoords = coordinates.length > 0 ? coordinates : guideCoordinates;
         const initialCenter: [number, number] =
-          activeMarker ?? coordinates[coordinates.length - 1] ?? [0, 20];
-        const initialZoom = coordinates.length > 0 || activeMarker ? 14 : 1.5;
+          activeMarker ?? seedCoords[seedCoords.length - 1] ?? [73.8567, 18.5204];
+        const initialZoom = seedCoords.length > 0 || activeMarker ? 14 : 11;
 
         map = new maplibregl.Map({
           container: containerRef.current,
@@ -64,8 +78,31 @@ export function RouteMap({
           map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
         }
 
+        map.on("click", (e) => {
+          onMapClickRef.current?.([e.lngLat.lng, e.lngLat.lat]);
+        });
+
         map.on("load", () => {
           if (disposed || !map) return;
+
+          // Dashed cyan guide route layer (rendered beneath active GPS trail)
+          map.addSource("stride-guide-route", {
+            type: "geojson",
+            data: { type: "FeatureCollection", features: [] },
+          });
+
+          map.addLayer({
+            id: "stride-guide-line",
+            type: "line",
+            source: "stride-guide-route",
+            layout: { "line-join": "round", "line-cap": "round" },
+            paint: {
+              "line-color": "#38BDF8",
+              "line-width": 4,
+              "line-dasharray": [2, 2],
+              "line-opacity": 0.85,
+            },
+          });
 
           map.addSource("stride-route-base", {
             type: "geojson",
@@ -134,6 +171,9 @@ export function RouteMap({
       activeMarkerRef.current?.remove();
       startMarkerRef.current?.remove();
       endMarkerRef.current?.remove();
+      activeMarkerRef.current = null;
+      startMarkerRef.current = null;
+      endMarkerRef.current = null;
       map?.remove();
       mapRef.current = null;
     };
@@ -142,109 +182,132 @@ export function RouteMap({
 
   React.useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    const maplibregl = libRef.current;
+    if (!map || !maplibregl || !mapReady) return;
 
-    const update = async () => {
-      const maplibregl = (await import("maplibre-gl")).default;
-      const baseSrc = map.getSource("stride-route-base") as
-        | { setData: (data: GeoJSON.FeatureCollection) => void }
-        | undefined;
-      const replaySrc = map.getSource("stride-route-replay") as
-        | { setData: (data: GeoJSON.FeatureCollection) => void }
-        | undefined;
+    const guideSrc = map.getSource("stride-guide-route") as
+      | { setData: (data: GeoJSON.FeatureCollection) => void }
+      | undefined;
+    const baseSrc = map.getSource("stride-route-base") as
+      | { setData: (data: GeoJSON.FeatureCollection) => void }
+      | undefined;
+    const replaySrc = map.getSource("stride-route-replay") as
+      | { setData: (data: GeoJSON.FeatureCollection) => void }
+      | undefined;
 
-      if (baseSrc) {
-        baseSrc.setData({
-          type: "FeatureCollection",
-          features:
-            coordinates.length >= 2
-              ? [
-                  {
-                    type: "Feature",
-                    properties: {},
-                    geometry: { type: "LineString", coordinates },
-                  },
-                ]
-              : [],
-        });
+    if (guideSrc) {
+      guideSrc.setData({
+        type: "FeatureCollection",
+        features:
+          guideCoordinates.length >= 2
+            ? [
+                {
+                  type: "Feature",
+                  properties: {},
+                  geometry: { type: "LineString", coordinates: guideCoordinates },
+                },
+              ]
+            : [],
+      });
+    }
+
+    if (baseSrc) {
+      baseSrc.setData({
+        type: "FeatureCollection",
+        features:
+          coordinates.length >= 2
+            ? [
+                {
+                  type: "Feature",
+                  properties: {},
+                  geometry: { type: "LineString", coordinates },
+                },
+              ]
+            : [],
+      });
+    }
+
+    if (replaySrc) {
+      const sliced =
+        replayIndex !== null && replayIndex >= 1
+          ? coordinates.slice(0, replayIndex + 1)
+          : [];
+      replaySrc.setData({
+        type: "FeatureCollection",
+        features:
+          sliced.length >= 2
+            ? [
+                {
+                  type: "Feature",
+                  properties: {},
+                  geometry: { type: "LineString", coordinates: sliced },
+                },
+              ]
+            : [],
+      });
+    }
+
+    const pinSource = coordinates.length > 0 ? coordinates : guideCoordinates;
+    if (pinSource.length >= 1) {
+      if (!startMarkerRef.current) {
+        const el = document.createElement("div");
+        el.className = "h-3.5 w-3.5 rounded-full bg-emerald-400 border-2 border-slate-950 shadow";
+        startMarkerRef.current = new maplibregl.Marker({ element: el })
+          .setLngLat(pinSource[0])
+          .addTo(map);
+      } else {
+        startMarkerRef.current.setLngLat(pinSource[0]);
       }
+    } else if (startMarkerRef.current) {
+      startMarkerRef.current.remove();
+      startMarkerRef.current = null;
+    }
 
-      if (replaySrc) {
-        const sliced =
-          replayIndex !== null && replayIndex >= 1
-            ? coordinates.slice(0, replayIndex + 1)
-            : [];
-        replaySrc.setData({
-          type: "FeatureCollection",
-          features:
-            sliced.length >= 2
-              ? [
-                  {
-                    type: "Feature",
-                    properties: {},
-                    geometry: { type: "LineString", coordinates: sliced },
-                  },
-                ]
-              : [],
-        });
+    if (pinSource.length >= 2 && !followUser) {
+      if (!endMarkerRef.current) {
+        const el = document.createElement("div");
+        el.className = "h-3.5 w-3.5 rounded-full bg-orange-500 border-2 border-white shadow";
+        endMarkerRef.current = new maplibregl.Marker({ element: el })
+          .setLngLat(pinSource[pinSource.length - 1])
+          .addTo(map);
+      } else {
+        endMarkerRef.current.setLngLat(pinSource[pinSource.length - 1]);
       }
+    } else if (endMarkerRef.current) {
+      endMarkerRef.current.remove();
+      endMarkerRef.current = null;
+    }
 
-      // Start & end pins
-      if (coordinates.length >= 1) {
-        if (!startMarkerRef.current) {
-          const el = document.createElement("div");
-          el.className = "h-3.5 w-3.5 rounded-full bg-emerald-400 border-2 border-slate-950 shadow";
-          startMarkerRef.current = new maplibregl.Marker({ element: el })
-            .setLngLat(coordinates[0])
-            .addTo(map);
-        } else {
-          startMarkerRef.current.setLngLat(coordinates[0]);
-        }
+    const markerPos =
+      activeMarker ??
+      (replayIndex !== null && coordinates[replayIndex]
+        ? coordinates[replayIndex]
+        : null);
+
+    if (markerPos) {
+      if (!activeMarkerRef.current) {
+        const el = document.createElement("div");
+        el.className =
+          "h-4 w-4 rounded-full bg-sky-400 border-2 border-white shadow-[0_0_0_6px_rgba(56,189,248,0.28)]";
+        activeMarkerRef.current = new maplibregl.Marker({ element: el })
+          .setLngLat(markerPos)
+          .addTo(map);
+      } else {
+        activeMarkerRef.current.setLngLat(markerPos);
       }
+    } else if (activeMarkerRef.current) {
+      activeMarkerRef.current.remove();
+      activeMarkerRef.current = null;
+    }
 
-      if (coordinates.length >= 2 && !followUser) {
-        if (!endMarkerRef.current) {
-          const el = document.createElement("div");
-          el.className = "h-3.5 w-3.5 rounded-full bg-orange-500 border-2 border-white shadow";
-          endMarkerRef.current = new maplibregl.Marker({ element: el })
-            .setLngLat(coordinates[coordinates.length - 1])
-            .addTo(map);
-        } else {
-          endMarkerRef.current.setLngLat(coordinates[coordinates.length - 1]);
-        }
-      }
-
-      // Active live/replay dot
-      const markerPos =
-        activeMarker ??
-        (replayIndex !== null && coordinates[replayIndex]
-          ? coordinates[replayIndex]
-          : null);
-
-      if (markerPos) {
-        if (!activeMarkerRef.current) {
-          const el = document.createElement("div");
-          el.className =
-            "h-4 w-4 rounded-full bg-sky-400 border-2 border-white shadow-[0_0_0_6px_rgba(56,189,248,0.28)]";
-          activeMarkerRef.current = new maplibregl.Marker({ element: el })
-            .setLngLat(markerPos)
-            .addTo(map);
-        } else {
-          activeMarkerRef.current.setLngLat(markerPos);
-        }
-      }
-
-      if (followUser && markerPos) {
-        map.easeTo({ center: markerPos, zoom: Math.max(map.getZoom(), 15), duration: 400 });
-      } else if (!followUser && coordinates.length >= 2 && replayIndex === null) {
-        const bounds = new maplibregl.LngLatBounds(coordinates[0], coordinates[0]);
-        for (const c of coordinates) bounds.extend(c);
-        map.fitBounds(bounds, { padding: 48, maxZoom: 16, duration: 500 });
-      }
-    };
-
-    void update();
-  }, [coordinates, activeMarker, replayIndex, followUser, mapReady]);
+    if (followUser && markerPos) {
+      map.easeTo({ center: markerPos, zoom: Math.max(map.getZoom(), 15), duration: 400 });
+    } else if (!followUser && pinSource.length >= 2 && replayIndex === null && !onMapClickRef.current) {
+      const bounds = new maplibregl.LngLatBounds(pinSource[0], pinSource[0]);
+      for (const c of pinSource) bounds.extend(c);
+      map.fitBounds(bounds, { padding: 48, maxZoom: 16, duration: 500 });
+    }
+  }, [coordinates, guideCoordinates, activeMarker, replayIndex, followUser, mapReady]);
 
   if (mapError) {
     return (
@@ -265,7 +328,7 @@ export function RouteMap({
   return (
     <div
       ref={containerRef}
-      className={cn("relative overflow-hidden rounded-2xl bg-surface", className)}
+      className={cn("relative overflow-hidden rounded-2xl bg-surface", className, onMapClick && "cursor-crosshair")}
       role="region"
       aria-label="Interactive GPS route map"
     />
