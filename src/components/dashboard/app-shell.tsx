@@ -1,0 +1,237 @@
+"use client";
+
+import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
+import {
+  Activity,
+  BarChart3,
+  Bot,
+  Footprints,
+  HeartPulse,
+  LayoutDashboard,
+  LogOut,
+  Navigation,
+  Settings,
+  Trophy,
+  Upload,
+  Users,
+} from "lucide-react";
+import { cn } from "@/lib/utils";
+import { createSupabaseBrowserClient } from "@/lib/supabase/client";
+import { Button } from "@/components/ui/button";
+
+const SIDEBAR_ITEMS = [
+  { href: "/dashboard", label: "Overview", icon: LayoutDashboard },
+  { href: "/track", label: "Live Track", icon: Navigation, highlight: true },
+  { href: "/activities", label: "Activities", icon: Activity },
+  { href: "/analytics", label: "Analytics", icon: BarChart3 },
+  { href: "/readiness", label: "Readiness", icon: HeartPulse },
+  { href: "/coach", label: "AI Coach", icon: Bot },
+  { href: "/gear", label: "Gear", icon: Footprints },
+  { href: "/social", label: "Community", icon: Users },
+  { href: "/challenges", label: "Challenges", icon: Trophy },
+  { href: "/integrations", label: "Import & Sync", icon: Upload },
+  { href: "/settings", label: "Settings", icon: Settings },
+];
+
+const MOBILE_TABS = [
+  { href: "/dashboard", label: "Home", icon: LayoutDashboard },
+  { href: "/activities", label: "History", icon: Activity },
+  { href: "/track", label: "Record", icon: Navigation, primary: true },
+  { href: "/analytics", label: "Stats", icon: BarChart3 },
+  { href: "/coach", label: "AI Coach", icon: Bot },
+];
+
+export function AppShell({
+  children,
+  displayName,
+  username,
+}: {
+  children: React.ReactNode;
+  displayName?: string | null;
+  username?: string | null;
+}) {
+  const pathname = usePathname();
+  const router = useRouter();
+
+  const handleSignOut = async () => {
+    const supabase = createSupabaseBrowserClient();
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
+    router.push("/login");
+    router.refresh();
+  };
+
+  return (
+    <div className="min-h-screen bg-background text-foreground">
+      {/* Desktop Sidebar */}
+      <aside className="fixed inset-y-0 left-0 z-30 hidden w-64 flex-col border-r border-border bg-surface/95 lg:flex">
+        <div className="flex h-16 items-center gap-3 border-b border-border px-6">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary/15 ring-1 ring-primary/40">
+            <svg viewBox="0 0 32 32" className="h-5 w-5" aria-hidden="true">
+              <path
+                d="M4 22 L11 12 L16 18 L22 8 L28 22"
+                fill="none"
+                stroke="#EA580C"
+                strokeWidth="3"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <circle cx="22" cy="8" r="2.2" fill="#10B981" />
+            </svg>
+          </div>
+          <div>
+            <p className="font-display text-xl font-bold leading-none tracking-wide text-white">
+              STRIDE <span className="text-primary">AI</span>
+            </p>
+            <p className="text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
+              GPS &amp; Coaching
+            </p>
+          </div>
+        </div>
+
+        <nav className="flex-1 space-y-1 overflow-y-auto p-3" aria-label="Primary">
+          {SIDEBAR_ITEMS.map((item) => {
+            const active =
+              pathname === item.href ||
+              (item.href !== "/dashboard" && pathname.startsWith(`${item.href}/`));
+            const Icon = item.icon;
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                className={cn(
+                  "flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-all",
+                  item.highlight && !active && "bg-primary/10 text-orange-300 ring-1 ring-primary/25 hover:bg-primary/20",
+                  active
+                    ? "bg-primary text-white shadow-md shadow-primary/20"
+                    : !item.highlight && "text-muted-foreground hover:bg-card hover:text-foreground"
+                )}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span>{item.label}</span>
+              </Link>
+            );
+          })}
+        </nav>
+
+        <div className="border-t border-border p-4">
+          <div className="mb-3 flex items-center gap-3 rounded-xl bg-card p-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-primary/20 font-display text-base font-bold text-primary">
+              {(displayName || "A").slice(0, 1).toUpperCase()}
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm font-semibold text-foreground">
+                {displayName || "Athlete"}
+              </p>
+              <p className="truncate text-xs text-muted-foreground">
+                @{username || "stride_athlete"}
+              </p>
+            </div>
+          </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={handleSignOut}
+            className="w-full justify-start text-muted-foreground hover:text-destructive"
+          >
+            <LogOut className="h-4 w-4" />
+            Sign out
+          </Button>
+        </div>
+      </aside>
+
+      {/* Mobile Top Header */}
+      <header className="pt-safe sticky top-0 z-20 flex h-14 items-center justify-between border-b border-border bg-surface/90 px-4 backdrop-blur-md lg:hidden">
+        <Link href="/dashboard" className="flex items-center gap-2">
+          <span className="font-display text-xl font-bold tracking-wide text-white">
+            STRIDE <span className="text-primary">AI</span>
+          </span>
+        </Link>
+        <div className="flex items-center gap-1">
+          <Link
+            href="/social"
+            className="flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground hover:bg-card hover:text-foreground"
+            aria-label="Community feed"
+          >
+            <Users className="h-4 w-4" />
+          </Link>
+          <Link
+            href="/integrations"
+            className="flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground hover:bg-card hover:text-foreground"
+            aria-label="Import routes"
+          >
+            <Upload className="h-4 w-4" />
+          </Link>
+          <Link
+            href="/settings"
+            className="flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground hover:bg-card hover:text-foreground"
+            aria-label="Settings"
+          >
+            <Settings className="h-4 w-4" />
+          </Link>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="min-h-screen pb-24 lg:pb-8 lg:pl-64">
+        <div className="mx-auto w-full max-w-6xl px-4 py-5 sm:px-6 lg:px-8 lg:py-8">
+          {children}
+        </div>
+      </main>
+
+      {/* Mobile Bottom Navigation */}
+      <nav
+        aria-label="Mobile navigation"
+        className="pb-safe fixed inset-x-0 bottom-0 z-30 border-t border-border bg-surface/95 backdrop-blur-lg lg:hidden"
+      >
+        <div className="mx-auto grid max-w-md grid-cols-5 items-end px-2 pt-2">
+          {MOBILE_TABS.map((tab) => {
+            const active =
+              pathname === tab.href ||
+              (tab.href !== "/dashboard" && pathname.startsWith(`${tab.href}/`));
+            const Icon = tab.icon;
+
+            if (tab.primary) {
+              return (
+                <Link
+                  key={tab.href}
+                  href={tab.href}
+                  className="flex flex-col items-center gap-1 pb-1"
+                  aria-label="Record live GPS activity"
+                >
+                  <span
+                    className={cn(
+                      "flex h-12 w-12 -translate-y-2 items-center justify-center rounded-full shadow-lg shadow-primary/35 ring-4 ring-surface transition-transform active:scale-95",
+                      active ? "bg-primary-hover text-white" : "bg-primary text-white"
+                    )}
+                  >
+                    <Icon className="h-5 w-5" />
+                  </span>
+                  <span className="-mt-1.5 text-[10px] font-semibold text-orange-300">
+                    {tab.label}
+                  </span>
+                </Link>
+              );
+            }
+
+            return (
+              <Link
+                key={tab.href}
+                href={tab.href}
+                className={cn(
+                  "flex min-h-[44px] flex-col items-center justify-center gap-1 pb-1 text-[10px] font-medium transition-colors",
+                  active ? "text-primary" : "text-muted-foreground"
+                )}
+              >
+                <Icon className="h-5 w-5" />
+                <span>{tab.label}</span>
+              </Link>
+            );
+          })}
+        </div>
+      </nav>
+    </div>
+  );
+}

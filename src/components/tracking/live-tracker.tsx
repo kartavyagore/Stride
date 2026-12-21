@@ -1,0 +1,1086 @@
+"use client";
+
+import * as React from "react";
+import { useRouter } from "next/navigation";
+import {
+  AlertTriangle,
+  Bike,
+  Bluetooth,
+  BluetoothConnected,
+  CheckCircle2,
+  CloudOff,
+  CloudUpload,
+  Copy,
+  Footprints,
+  HeartPulse,
+  Loader2,
+  Mountain,
+  Pause,
+  Play,
+  Radio,
+  RefreshCw,
+  Square,
+  Trash2,
+  Volume2,
+  VolumeX,
+  Wifi,
+  Zap,
+} from "lucide-react";
+import { toast } from "sonner";
+import { RouteMap } from "@/components/maps/route-map";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Input, Label, Textarea } from "@/components/ui/input";
+import { getHeartRateZone } from "@/features/analytics/sports-science";
+import {
+  appendLocalGpsPoint,
+  deleteLocalSession,
+  getLocalSessionPoints,
+  getRecoverableSessions,
+  saveLocalSession,
+} from "@/features/gps/db";
+import { evaluateGpsPoint } from "@/features/gps/engine";
+import { GpsKalmanFilter } from "@/features/gps/kalman";
+import {
+  finalizeRemoteActivity,
+  registerBackgroundSyncTag,
+  syncSessionBatch,
+} from "@/features/gps/sync";
+import { announceSplitCue, speakCue } from "@/features/sensors/audio-cues";
+import {
+  BluetoothHeartRateMonitor,
+  isWebBluetoothSupported,
+  type BleSensorState,
+} from "@/features/sensors/bluetooth-hr";
+import { useTrackingStore } from "@/stores/tracking-store";
+import type {
+  GpsPoint,
+  SportType,
+  TrackingSessionSnapshot,
+  UnitSystem,
+  VisibilityLevel,
+} from "@/types/domain";
+import {
+  formatDistanceValue,
+  formatDuration,
+  formatElevation,
+  formatPace,
+  formatSpeed,
+} from "@/utils/format";
+
+const SPORTS: Array<{ id: SportType; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  { id: "running", label: "Run", icon: Zap },
+  { id: "walking", label: "Walk", icon: Footprints },
+  { id: "hiking", label: "Hike", icon: Mountain },
+  { id: "cycling", label: "Ride", icon: Bike },
+];
+
+export function LiveTracker({
+  unit = "km",
+  defaultVisibility = "followers",
+  canSyncCloud = true,
+  maxHeartRate = 190,
+}: {
+  unit?: UnitSystem;
+  defaultVisibility?: VisibilityLevel;
+  canSyncCloud?: boolean;
+  maxHeartRate?: number;
+}) {
+  const router = useRouter();
+  const store = useTrackingStore();
+
+  const watchIdRef = React.useRef<number | null>(null);
+  const wakeLockRef = React.useRef<{ release: () => Promise<void> } | null>(null);
+  const syncTimerRef = React.useRef<number | null>(null);
+  const beaconTimerRef = React.useRef<number | null>(null);
+  const syncingRef = React.useRef(false);
+  const kalmanRef = React.useRef(new GpsKalmanFilter(3.0));
+  const bleMonitorRef = React.useRef<BluetoothHeartRateMonitor | null>(null);
+  const latestBpmRef = React.useRef<number | null>(null);
+  const lastSplitAnnouncedRef = React.useRef(0);
+  const slowTicksRef = React.useRef(0);
+  const autoPausedRef = React.useRef(false);
+
+  const [recoverable, setRecoverable] = React.useState<TrackingSessionSnapshot | null>(null);
+  const [showSaveModal, setShowSaveModal] = React.useState(false);
+  const [title, setTitle] = React.useState("");
+  const [description, setDescription] = React.useState("");
+  const [visibility, setVisibility] = React.useState<VisibilityLevel>(defaultVisibility);
+  const [rpe, setRpe] = React.useState<number | null>(null);
+  const [saving, setSaving] = React.useState(false);
+
+  // Advanced live features
+  const [bleSupported, setBleSupported] = React.useState(false);
+  const [bleState, setBleState] = React.useState<BleSensorState>({
+    connected: false,
+    deviceName: null,
+    batteryPct: null,
+    bpm: null,
+    lastUpdatedMs: null,
+    error: null,
+  });
+  const [audioCues, setAudioCues] = React.useState(true);
+  const [autoPause, setAutoPause] = React.useState(false);
+  const [useKalman, setUseKalman] = React.useState(true);
+  const [beaconToken, setBeaconToken] = React.useState<string | null>(null);
+  const [beaconEnabled, setBeaconEnabled] = React.useState(false);
+
+  React.useEffect(() => {
+    setBleSupported(isWebBluetoothSupported());
+    bleMonitorRef.current = new BluetoothHeartRateMonitor();
+    return () => {
+      bleMonitorRef.current?.disconnect();
+    };
+  }, []);
+
+  React.useEffect(() => {
+    let mounted = true;
+    getRecoverableSessions().then((sessions) => {
+      if (mounted && sessions.length > 0 && !useTrackingStore.getState().sessionId) {
+        setRecoverable(sessions[0]);
+      }
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    const updateOnline = () => {
+      useTrackingStore.getState().setOnline(navigator.onLine);
+      if (navigator.onLine) {
+        void flushSyncQueue();
+      }
+    };
+    window.addEventListener("online", updateOnline);
+    window.addEventListener("offline", updateOnline);
+
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === "STRIDE_FLUSH_GPS_QUEUE") {
+        void flushSyncQueue();
+      }
+    };
+    navigator.serviceWorker?.addEventListener("message", handleSwMessage);
+
+    return () => {
+      window.removeEventListener("online", updateOnline);
+      window.removeEventListener("offline", updateOnline);
+      navigator.serviceWorker?.removeEventListener("message", handleSwMessage);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canSyncCloud]);
+
+  React.useEffect(() => {
+    const onVisibilityChange = () => {
+      const s = useTrackingStore.getState();
+      if (s.status !== "recording") return;
+      if (document.hidden) {
+        s.markInterrupted(Date.now(), "visibility_hidden");
+        s.setVisibilityWarning(true);
+        const snap = s.getSnapshot();
+        if (snap) void saveLocalSession(snap);
+      } else {
+        s.setVisibilityWarning(true);
+        void flushSyncQueue();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  React.useEffect(() => {
+    const interval = window.setInterval(() => {
+      useTrackingStore.getState().tickClock(Date.now());
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      if (watchIdRef.current !== null && typeof navigator !== "undefined") {
+        navigator.geolocation?.clearWatch(watchIdRef.current);
+      }
+      if (syncTimerRef.current !== null) window.clearInterval(syncTimerRef.current);
+      if (beaconTimerRef.current !== null) window.clearInterval(beaconTimerRef.current);
+      void wakeLockRef.current?.release().catch(() => {});
+    };
+  }, []);
+
+  const handleToggleBle = async () => {
+    if (!bleMonitorRef.current) return;
+    if (bleState.connected) {
+      bleMonitorRef.current.disconnect();
+      latestBpmRef.current = null;
+      toast.info("Heart rate sensor disconnected.");
+      return;
+    }
+
+    const res = await bleMonitorRef.current.connect(
+      (reading) => {
+        latestBpmRef.current = reading.bpm;
+      },
+      (state) => {
+        setBleState(state);
+      }
+    );
+    if (res.connected) {
+      toast.success(`Paired ${res.deviceName || "Mi Band 3"}! Recording live BPM.`);
+      speakCue("Heart rate sensor connected", audioCues);
+    } else if (res.error) {
+      toast.error(res.error);
+    }
+  };
+
+  const pushBeaconUpdate = React.useCallback(async () => {
+    const s = useTrackingStore.getState();
+    if (!canSyncCloud || !s.sessionId) return;
+    try {
+      const res = await fetch("/api/beacon", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: s.sessionId,
+          sportType: s.sportType,
+          title: `${s.sportType.charAt(0).toUpperCase() + s.sportType.slice(1)} Live`,
+          lat: s.lastPoint?.lat ?? null,
+          lng: s.lastPoint?.lng ?? null,
+          distanceMeters: s.distanceMeters,
+          elapsedSec: s.elapsedTimeSec,
+          paceSecPerKm: s.avgPaceSecPerKm,
+          heartRate: latestBpmRef.current,
+          trailCoords: s.acceptedCoords.slice(-250),
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setBeaconToken(data.token);
+      }
+    } catch {
+      // Non-fatal while offline
+    }
+  }, [canSyncCloud]);
+
+  const handleToggleBeacon = async () => {
+    if (!canSyncCloud) {
+      toast.error("Supabase must be configured to share a Live Safety Beacon link.");
+      return;
+    }
+    if (beaconEnabled) {
+      setBeaconEnabled(false);
+      if (beaconTimerRef.current) window.clearInterval(beaconTimerRef.current);
+      if (store.sessionId) {
+        await fetch(`/api/beacon?sessionId=${encodeURIComponent(store.sessionId)}`, {
+          method: "DELETE",
+        });
+      }
+      setBeaconToken(null);
+      toast.info("Live Safety Beacon stopped.");
+      return;
+    }
+
+    setBeaconEnabled(true);
+    await pushBeaconUpdate();
+    beaconTimerRef.current = window.setInterval(() => {
+      void pushBeaconUpdate();
+    }, 10_000);
+    toast.success("Live Safety Beacon enabled! Share the link with family or friends.");
+  };
+
+  const requestWakeLock = async () => {
+    try {
+      if ("wakeLock" in navigator) {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: "screen") => Promise<{ release: () => Promise<void> }> };
+        };
+        wakeLockRef.current = (await nav.wakeLock?.request("screen")) ?? null;
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const releaseWakeLock = async () => {
+    try {
+      await wakeLockRef.current?.release();
+      wakeLockRef.current = null;
+    } catch {
+      // ignore
+    }
+  };
+
+  const flushSyncQueue = React.useCallback(async () => {
+    const s = useTrackingStore.getState();
+    if (!canSyncCloud || !s.sessionId || !s.startedAtMs || syncingRef.current) return;
+    if (s.points.length === 0) return;
+
+    syncingRef.current = true;
+    s.setSyncState("syncing", s.unsyncedCount);
+    try {
+      const result = await syncSessionBatch(
+        s.sessionId,
+        s.sportType,
+        new Date(s.startedAtMs).toISOString()
+      );
+      if (result.error) {
+        s.setSyncState("error", result.remainingCount, result.error);
+        if (result.offline) {
+          await registerBackgroundSyncTag();
+        }
+      } else {
+        s.setSyncState("synced", result.remainingCount, null);
+      }
+    } finally {
+      syncingRef.current = false;
+    }
+  }, [canSyncCloud]);
+
+  const stopGpsWatch = () => {
+    if (watchIdRef.current !== null) {
+      navigator.geolocation?.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+    if (syncTimerRef.current !== null) {
+      window.clearInterval(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+    void releaseWakeLock();
+  };
+
+  const startGpsWatch = () => {
+    if (!("geolocation" in navigator)) {
+      store.setGpsStatus("error", "This browser does not support the Geolocation API.");
+      toast.error("Geolocation API is not available on this device.");
+      return;
+    }
+
+    stopGpsWatch();
+    store.setGpsStatus("searching");
+    void requestWakeLock();
+
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      async (position) => {
+        const s = useTrackingStore.getState();
+        if (s.status !== "recording" && s.status !== "interrupted") return;
+
+        const nowMs = position.timestamp || Date.now();
+        const rawLat = position.coords.latitude;
+        const rawLng = position.coords.longitude;
+        const accuracyM = Number.isFinite(position.coords.accuracy)
+          ? position.coords.accuracy
+          : null;
+
+        // Optional 2D Kalman smoothing for steadier live route & pace
+        const smoothed = useKalman
+          ? kalmanRef.current.process(rawLat, rawLng, accuracyM, nowMs)
+          : { lat: rawLat, lng: rawLng };
+
+        const candidate = {
+          lat: smoothed.lat,
+          lng: smoothed.lng,
+          timestampMs: nowMs,
+          accuracyM,
+          segmentIndex: s.currentSegmentIndex,
+        };
+
+        const prevAccepted = s.lastPoint
+          ? {
+              lat: s.lastPoint.lat,
+              lng: s.lastPoint.lng,
+              timestampMs: s.lastPoint.timestampMs,
+              accuracyM: s.lastPoint.accuracyM,
+              segmentIndex: s.lastPoint.segmentIndex,
+            }
+          : null;
+
+        const decision = evaluateGpsPoint(candidate, prevAccepted, s.sportType);
+
+        // Auto-Pause heuristic when enabled
+        if (autoPause && position.coords.speed !== null && Number.isFinite(position.coords.speed)) {
+          if (position.coords.speed < 0.45) {
+            slowTicksRef.current += 1;
+            if (slowTicksRef.current >= 4 && !autoPausedRef.current) {
+              autoPausedRef.current = true;
+              speakCue("Auto paused", audioCues);
+            }
+          } else if (position.coords.speed > 0.85) {
+            slowTicksRef.current = 0;
+            if (autoPausedRef.current) {
+              autoPausedRef.current = false;
+              speakCue("Auto resumed", audioCues);
+            }
+          }
+        }
+
+        if (decision.isGap && prevAccepted) {
+          s.markInterrupted(
+            nowMs,
+            "gps_timeout",
+            Math.round((nowMs - prevAccepted.timestampMs) / 1000)
+          );
+        }
+
+        const currentHr =
+          bleState.lastUpdatedMs && Date.now() - bleState.lastUpdatedMs < 15_000
+            ? latestBpmRef.current
+            : latestBpmRef.current;
+
+        const point: GpsPoint = {
+          clientPointId: `${s.sessionId}-pt-${s.nextSeq}-${nowMs}`,
+          sessionId: s.sessionId!,
+          seq: s.nextSeq,
+          segmentIndex: s.currentSegmentIndex,
+          recordedAt: new Date(nowMs).toISOString(),
+          timestampMs: nowMs,
+          lat: candidate.lat,
+          lng: candidate.lng,
+          altitudeM:
+            position.coords.altitude !== null && Number.isFinite(position.coords.altitude)
+              ? position.coords.altitude
+              : null,
+          accuracyM,
+          altitudeAccuracyM:
+            position.coords.altitudeAccuracy !== null &&
+            Number.isFinite(position.coords.altitudeAccuracy)
+              ? position.coords.altitudeAccuracy
+              : null,
+          speedMps:
+            position.coords.speed !== null &&
+            Number.isFinite(position.coords.speed) &&
+            position.coords.speed >= 0
+              ? position.coords.speed
+              : null,
+          headingDeg:
+            position.coords.heading !== null &&
+            Number.isFinite(position.coords.heading) &&
+            position.coords.heading >= 0
+              ? position.coords.heading
+              : null,
+          heartRate: currentHr,
+          cadence: null,
+          isFilteredOut: !decision.accepted || autoPausedRef.current,
+          filterReason: autoPausedRef.current ? "auto_paused" : decision.reason,
+          synced: false,
+        };
+
+        await appendLocalGpsPoint(point);
+        s.addPoint(
+          point,
+          !point.isFilteredOut ? decision.distanceFromPrevMeters : 0
+        );
+
+        // Hands-free audio split announcement every 1 km / 1 mi
+        const nextState = useTrackingStore.getState();
+        const splitUnitMeters = unit === "mi" ? 1609.344 : 1000;
+        const completedSplits = Math.floor(nextState.distanceMeters / splitUnitMeters);
+        if (completedSplits > lastSplitAnnouncedRef.current) {
+          lastSplitAnnouncedRef.current = completedSplits;
+          announceSplitCue({
+            splitNumber: completedSplits,
+            unit,
+            paceSecPerKm: nextState.avgPaceSecPerKm,
+            heartRate: currentHr,
+            enabled: audioCues,
+          });
+        }
+
+        const snap = nextState.getSnapshot();
+        if (snap) await saveLocalSession(snap);
+      },
+      (err) => {
+        const s = useTrackingStore.getState();
+        if (err.code === err.PERMISSION_DENIED) {
+          s.setGpsStatus(
+            "denied",
+            "Location permission denied. Enable GPS access in your browser/site settings."
+          );
+          s.pauseSession(Date.now());
+          stopGpsWatch();
+          toast.error("GPS permission denied.");
+        } else if (err.code === err.TIMEOUT) {
+          s.setGpsStatus("weak", "Waiting for satellite fix (GPS timeout).");
+        } else {
+          s.setGpsStatus("error", err.message || "Position unavailable.");
+        }
+      },
+      {
+        enableHighAccuracy: true,
+        maximumAge: 0,
+        timeout: 15000,
+      }
+    );
+
+    syncTimerRef.current = window.setInterval(() => {
+      void flushSyncQueue();
+    }, 15_000);
+  };
+
+  const handleStart = async () => {
+    kalmanRef.current.reset();
+    lastSplitAnnouncedRef.current = 0;
+    slowTicksRef.current = 0;
+    autoPausedRef.current = false;
+
+    const sessionId =
+      typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `sess-${Date.now()}`;
+    const nowMs = Date.now();
+    store.startSession(sessionId, store.sportType, nowMs);
+    const snap = useTrackingStore.getState().getSnapshot();
+    if (snap) await saveLocalSession(snap);
+    startGpsWatch();
+    speakCue(`Starting ${store.sportType}`, audioCues);
+    toast.success(`Tracking ${store.sportType} — acquiring GPS signal...`);
+  };
+
+  const handlePause = async () => {
+    store.pauseSession(Date.now());
+    stopGpsWatch();
+    speakCue("Workout paused", audioCues);
+    const snap = useTrackingStore.getState().getSnapshot();
+    if (snap) await saveLocalSession(snap);
+    void flushSyncQueue();
+  };
+
+  const handleResume = async () => {
+    autoPausedRef.current = false;
+    store.resumeSession(Date.now());
+    speakCue("Workout resumed", audioCues);
+    const snap = useTrackingStore.getState().getSnapshot();
+    if (snap) await saveLocalSession(snap);
+    startGpsWatch();
+  };
+
+  const handleOpenFinish = () => {
+    void handlePause();
+    const hour = new Date().getHours();
+    const timeLabel = hour < 12 ? "Morning" : hour < 17 ? "Afternoon" : "Evening";
+    const sportLabel = store.sportType.charAt(0).toUpperCase() + store.sportType.slice(1);
+    setTitle(`${timeLabel} ${sportLabel}`);
+    setShowSaveModal(true);
+  };
+
+  const handleSaveActivity = async () => {
+    const s = useTrackingStore.getState();
+    if (!s.sessionId || !s.startedAtMs) return;
+    if (s.points.filter((p) => !p.isFilteredOut).length === 0) {
+      toast.error("No valid GPS points recorded yet. Wait for a GPS fix or discard.");
+      return;
+    }
+
+    setSaving(true);
+    try {
+      if (!canSyncCloud) {
+        toast.error("Supabase is not configured. Your route remains safely saved in IndexedDB.");
+        setSaving(false);
+        return;
+      }
+
+      const syncRes = await syncSessionBatch(
+        s.sessionId,
+        s.sportType,
+        new Date(s.startedAtMs).toISOString(),
+        title.trim() || "Recorded Activity"
+      );
+
+      if (syncRes.error) {
+        toast.error(`Sync incomplete: ${syncRes.error}. Activity remains safely queued locally.`);
+        setSaving(false);
+        return;
+      }
+
+      const finalized = await finalizeRemoteActivity({
+        sessionId: s.sessionId,
+        title: title.trim() || "Recorded Activity",
+        description: description.trim() || null,
+        sportType: s.sportType,
+        visibility,
+        pausedTimeSec: Math.round(s.accumulatedPausedMs / 1000),
+        wasInterrupted: s.interruptionEvents.length > 0,
+        startedAt: new Date(s.startedAtMs).toISOString(),
+        endedAt: new Date().toISOString(),
+        rpe,
+      });
+
+      if ("error" in finalized) {
+        toast.error(finalized.error);
+        setSaving(false);
+        return;
+      }
+
+      if (beaconTimerRef.current) window.clearInterval(beaconTimerRef.current);
+      setBeaconEnabled(false);
+      setBeaconToken(null);
+
+      await deleteLocalSession(s.sessionId);
+      store.reset();
+      setShowSaveModal(false);
+      toast.success("Activity saved with weather & debrief! Opening details...");
+      router.push(`/activities/${finalized.id}`);
+      router.refresh();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDiscard = async () => {
+    stopGpsWatch();
+    if (beaconTimerRef.current) window.clearInterval(beaconTimerRef.current);
+    setBeaconEnabled(false);
+    setBeaconToken(null);
+    if (store.sessionId) {
+      await deleteLocalSession(store.sessionId);
+    }
+    store.reset();
+    setShowSaveModal(false);
+    toast.info("Tracking session discarded.");
+  };
+
+  const handleRecoverSession = async () => {
+    if (!recoverable) return;
+    const pts = await getLocalSessionPoints(recoverable.sessionId);
+    store.restoreSnapshot(recoverable, pts);
+    setRecoverable(null);
+    toast.success(`Recovered ${pts.length} GPS points from local storage.`);
+  };
+
+  const handleDiscardRecoverable = async () => {
+    if (!recoverable) return;
+    await deleteLocalSession(recoverable.sessionId);
+    setRecoverable(null);
+    toast.info("Recovered session cleared.");
+  };
+
+  const isActive = store.status !== "idle";
+  const currentZone = bleState.bpm ? getHeartRateZone(bleState.bpm, maxHeartRate) : null;
+
+  const gpsBadgeVariant =
+    store.gpsStatus === "strong"
+      ? "accent"
+      : store.gpsStatus === "moderate"
+        ? "warning"
+        : store.gpsStatus === "denied" || store.gpsStatus === "error"
+          ? "destructive"
+          : "secondary";
+
+  const gpsLabel =
+    store.gpsStatus === "strong"
+      ? `GPS Strong (±${Math.round(store.accuracyM ?? 0)}m)`
+      : store.gpsStatus === "moderate"
+        ? `GPS Moderate (±${Math.round(store.accuracyM ?? 0)}m)`
+        : store.gpsStatus === "weak"
+          ? `GPS Weak${store.accuracyM ? ` (±${Math.round(store.accuracyM)}m)` : ""}`
+          : store.gpsStatus === "searching"
+            ? "Acquiring GPS..."
+            : store.gpsStatus === "denied"
+              ? "Permission Denied"
+              : store.gpsStatus === "error"
+                ? "GPS Unavailable"
+                : "GPS Standby";
+
+  return (
+    <div className="space-y-4">
+      {/* Recoverable Session Banner */}
+      {recoverable && !isActive && (
+        <Card className="border-warning/40 bg-warning/10">
+          <CardContent className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <RefreshCw className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+              <div>
+                <p className="text-sm font-semibold text-white">
+                  Unfinished {recoverable.sportType} session found locally
+                </p>
+                <p className="text-xs text-amber-200/80">
+                  {recoverable.pointCount} GPS points preserved ·{" "}
+                  {formatDistanceValue(recoverable.distanceMeters, unit)} {unit} recorded
+                </p>
+              </div>
+            </div>
+            <div className="flex gap-2">
+              <Button size="sm" onClick={handleRecoverSession}>Recover</Button>
+              <Button size="sm" variant="ghost" onClick={handleDiscardRecoverable}>Discard</Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Status & Sensor Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant={gpsBadgeVariant} className="px-3 py-1">
+            {gpsLabel}
+          </Badge>
+
+          <Badge variant={store.isOnline ? "secondary" : "warning"} className="px-2.5 py-1">
+            {store.isOnline ? <Wifi className="h-3.5 w-3.5 text-accent" /> : <CloudOff className="h-3.5 w-3.5" />}
+            {store.isOnline ? "Online" : "Offline"}
+          </Badge>
+
+          {isActive && (
+            <Badge variant={store.unsyncedCount > 0 ? "warning" : "accent"} className="px-2.5 py-1">
+              <CloudUpload className="h-3.5 w-3.5" />
+              {store.unsyncedCount > 0 ? `${store.unsyncedCount} queued` : "Synced"}
+            </Badge>
+          )}
+        </div>
+
+        <span className="text-xs text-muted-foreground tabular-nums">
+          {store.points.length} pts · {store.filteredCount} filtered
+        </span>
+      </div>
+
+      {/* Live Sensor & Assistant Controls */}
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          variant={bleState.connected ? "accent" : "secondary"}
+          onClick={handleToggleBle}
+          disabled={!bleSupported}
+          title={bleSupported ? "Pair Mi Band 3 or BLE Heart Rate Strap" : "Web Bluetooth requires Chrome/Edge on Android or desktop"}
+        >
+          {bleState.connected ? (
+            <BluetoothConnected className="h-3.5 w-3.5" />
+          ) : (
+            <Bluetooth className="h-3.5 w-3.5" />
+          )}
+          {bleState.connected
+            ? `${bleState.deviceName || "HR"} · ${bleState.bpm ?? "--"} bpm`
+            : "Pair Mi Band 3 / HR"}
+        </Button>
+
+        <Button
+          size="sm"
+          variant={audioCues ? "secondary" : "outline"}
+          onClick={() => setAudioCues((v) => !v)}
+        >
+          {audioCues ? <Volume2 className="h-3.5 w-3.5 text-accent" /> : <VolumeX className="h-3.5 w-3.5" />}
+          Audio Cues
+        </Button>
+
+        <Button
+          size="sm"
+          variant={autoPause ? "secondary" : "outline"}
+          onClick={() => setAutoPause((v) => !v)}
+        >
+          Auto-Pause {autoPause ? "On" : "Off"}
+        </Button>
+
+        <Button
+          size="sm"
+          variant={useKalman ? "secondary" : "outline"}
+          onClick={() => setUseKalman((v) => !v)}
+        >
+          Kalman {useKalman ? "On" : "Off"}
+        </Button>
+
+        {isActive && (
+          <Button
+            size="sm"
+            variant={beaconEnabled ? "default" : "outline"}
+            onClick={handleToggleBeacon}
+          >
+            <Radio className={`h-3.5 w-3.5 ${beaconEnabled ? "animate-pulse" : ""}`} />
+            {beaconEnabled ? "Beacon Live" : "Share Live Link"}
+          </Button>
+        )}
+      </div>
+
+      {/* Active Live Safety Beacon Copy Banner */}
+      {beaconToken && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-accent/40 bg-accent/10 px-3.5 py-2 text-xs text-emerald-100">
+          <span className="truncate">
+            Live Beacon URL: <code>{`/live/${beaconToken}`}</code>
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              const url = `${window.location.origin}/live/${beaconToken}`;
+              void navigator.clipboard.writeText(url);
+              toast.success("Live safety beacon link copied!");
+            }}
+          >
+            <Copy className="h-3.5 w-3.5" />
+            Copy
+          </Button>
+        </div>
+      )}
+
+      {store.visibilityHiddenWarning && isActive && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-warning/35 bg-warning/10 p-3 text-xs text-amber-200">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+          <p>
+            Tab moved to background or screen locked. Mobile browsers often pause GPS
+            when locked — keep this screen open for continuous tracking.
+          </p>
+        </div>
+      )}
+
+      {store.gpsError && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-red-200">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+          <p>{store.gpsError}</p>
+        </div>
+      )}
+
+      {/* Sport Selector */}
+      {!isActive && (
+        <div className="grid grid-cols-4 gap-2.5">
+          {SPORTS.map((sp) => {
+            const Icon = sp.icon;
+            const selected = store.sportType === sp.id;
+            return (
+              <button
+                key={sp.id}
+                type="button"
+                onClick={() => store.setSportType(sp.id)}
+                className={`flex min-h-[68px] flex-col items-center justify-center gap-1.5 rounded-2xl border p-3 text-xs font-semibold transition-all ${
+                  selected
+                    ? "border-primary bg-primary/15 text-white shadow-lg shadow-primary/15"
+                    : "border-border bg-card text-muted-foreground hover:border-border-strong hover:text-foreground"
+                }`}
+              >
+                <Icon className={`h-5 w-5 ${selected ? "text-primary" : ""}`} />
+                {sp.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Live MapLibre Map */}
+      <RouteMap
+        coordinates={store.acceptedCoords}
+        activeMarker={store.lastPoint ? [store.lastPoint.lng, store.lastPoint.lat] : null}
+        followUser={store.status === "recording"}
+        className="h-[290px] w-full border border-border-strong sm:h-[340px]"
+      />
+
+      {/* High-Contrast OLED Live Metrics HUD */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+        <Card className="col-span-2 border-border-strong bg-surface sm:col-span-1">
+          <CardContent className="p-4 text-center">
+            <p className="text-[11px] font-medium uppercase tracking-widest text-muted-foreground">
+              Distance ({unit})
+            </p>
+            <p className="metric-value mt-1 text-5xl font-bold text-white sm:text-6xl">
+              {formatDistanceValue(store.distanceMeters, unit)}
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card className="border-border-strong bg-surface">
+          <CardContent className="p-4 text-center">
+            <p className="text-[11px] font-medium uppercase tracking-widest text-muted-foreground">
+              Duration
+            </p>
+            <p className="metric-value mt-1 text-4xl font-bold text-white sm:text-5xl">
+              {formatDuration(store.elapsedTimeSec)}
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card className="border-border-strong bg-surface">
+          <CardContent className="p-4 text-center">
+            <p className="text-[11px] font-medium uppercase tracking-widest text-muted-foreground">
+              {bleState.connected ? "Heart Rate" : `Current Pace /${unit}`}
+            </p>
+            {bleState.connected ? (
+              <p className="metric-value mt-1 flex items-center justify-center gap-1.5 text-4xl font-bold text-primary sm:text-5xl">
+                <HeartPulse className="h-7 w-7 animate-pulse" />
+                {bleState.bpm ?? "--"}
+                {currentZone && <span className="text-base text-muted-foreground">Z{currentZone}</span>}
+              </p>
+            ) : (
+              <p className="metric-value mt-1 text-4xl font-bold text-accent sm:text-5xl">
+                {formatPace(store.currentPaceSecPerKm, unit)}
+              </p>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card className="border-border bg-card">
+          <CardContent className="p-3.5 text-center">
+            <p className="text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
+              Avg Pace /{unit}
+            </p>
+            <p className="metric-value mt-0.5 text-3xl font-bold text-foreground">
+              {formatPace(store.avgPaceSecPerKm, unit)}
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card className="border-border bg-card">
+          <CardContent className="p-3.5 text-center">
+            <p className="text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
+              Speed
+            </p>
+            <p className="metric-value mt-0.5 text-3xl font-bold text-foreground">
+              {formatSpeed(store.currentSpeedMps, unit)}
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card className="border-border bg-card">
+          <CardContent className="p-3.5 text-center">
+            <p className="text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
+              Elev. Gain
+            </p>
+            <p className="metric-value mt-0.5 text-3xl font-bold text-foreground">
+              {formatElevation(store.elevationGainM, unit)}
+            </p>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Controls */}
+      <div className="pt-1">
+        {!isActive ? (
+          <Button
+            size="xl"
+            className="h-16 w-full rounded-2xl font-display text-2xl uppercase tracking-wider"
+            onClick={handleStart}
+          >
+            <Play className="h-6 w-6 fill-current" />
+            Start {store.sportType}
+          </Button>
+        ) : (
+          <div className="grid grid-cols-2 gap-3">
+            {store.status === "recording" || store.status === "interrupted" ? (
+              <Button
+                variant="secondary"
+                size="xl"
+                className="h-16 rounded-2xl font-display text-xl uppercase tracking-wider"
+                onClick={handlePause}
+              >
+                <Pause className="h-6 w-6" />
+                Pause
+              </Button>
+            ) : (
+              <Button
+                variant="accent"
+                size="xl"
+                className="h-16 rounded-2xl font-display text-xl uppercase tracking-wider"
+                onClick={handleResume}
+              >
+                <Play className="h-6 w-6 fill-current" />
+                Resume
+              </Button>
+            )}
+
+            <Button
+              size="xl"
+              className="h-16 rounded-2xl font-display text-xl uppercase tracking-wider"
+              onClick={handleOpenFinish}
+            >
+              <Square className="h-5 w-5 fill-current" />
+              Finish
+            </Button>
+          </div>
+        )}
+      </div>
+
+      {/* Save Dialog with Post-Workout RPE */}
+      {showSaveModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-4 backdrop-blur-sm sm:items-center"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Save activity"
+        >
+          <Card className="w-full max-w-md border-border-strong bg-surface shadow-2xl">
+            <CardContent className="space-y-4 p-6">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-2xl font-bold uppercase text-white">
+                  Save Activity
+                </h2>
+                <Badge variant="accent">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  {formatDistanceValue(store.distanceMeters, unit)} {unit}
+                </Badge>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="act-title">Activity Title</Label>
+                <Input
+                  id="act-title"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  maxLength={140}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label>Perceived Effort (RPE 1–10)</Label>
+                <div className="grid grid-cols-10 gap-1">
+                  {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((val) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setRpe(rpe === val ? null : val)}
+                      className={`h-9 rounded-lg border text-xs font-bold transition-colors ${
+                        rpe === val
+                          ? "border-primary bg-primary text-white"
+                          : "border-border bg-card text-muted-foreground hover:text-white"
+                      }`}
+                    >
+                      {val}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="act-desc">Notes (optional)</Label>
+                <Textarea
+                  id="act-desc"
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="How did the session feel?"
+                  maxLength={2000}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="act-vis">Privacy</Label>
+                <select
+                  id="act-vis"
+                  value={visibility}
+                  onChange={(e) => setVisibility(e.target.value as VisibilityLevel)}
+                  className="flex h-11 w-full rounded-xl border border-border-strong bg-card px-3 text-sm text-foreground"
+                >
+                  <option value="private">Only Me (Private)</option>
+                  <option value="followers">Followers Only (Privacy-Trimmed)</option>
+                  <option value="public">Public (Privacy-Trimmed)</option>
+                </select>
+              </div>
+
+              <div className="flex flex-col gap-2 pt-2">
+                <Button size="lg" onClick={handleSaveActivity} disabled={saving}>
+                  {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+                  Save, Fetch Weather &amp; Debrief
+                </Button>
+                <div className="grid grid-cols-2 gap-2">
+                  <Button variant="outline" onClick={() => setShowSaveModal(false)} disabled={saving}>
+                    Back
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    className="text-red-400 hover:bg-destructive/10 hover:text-red-300"
+                    onClick={handleDiscard}
+                    disabled={saving}
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    Discard
+                  </Button>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+    </div>
+  );
+}

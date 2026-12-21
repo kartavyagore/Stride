@@ -1,0 +1,638 @@
+"use client";
+
+import * as React from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Bot,
+  CloudSun,
+  Download,
+  Heart,
+  HeartPulse,
+  Info,
+  MessageSquare,
+  Pause,
+  Play,
+  RefreshCw,
+  Send,
+  Shield,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import { toast } from "sonner";
+import { ShareCardButton } from "@/components/activities/share-card-button";
+import { RouteMap } from "@/components/maps/route-map";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { decodePolyline } from "@/features/gps/engine";
+import type { ActivityComment, ActivityDetail, UnitSystem } from "@/types/domain";
+import {
+  formatDateTime,
+  formatDistance,
+  formatDuration,
+  formatElevation,
+  formatPace,
+  formatSpeed,
+  sportColor,
+  sportFullLabel,
+} from "@/utils/format";
+
+export function ActivityDetailView({
+  activity,
+  viewerUserId,
+  unit = "km",
+}: {
+  activity: ActivityDetail;
+  viewerUserId: string;
+  unit?: UnitSystem;
+}) {
+  const router = useRouter();
+  const isOwner = activity.userId === viewerUserId;
+
+  const coords = React.useMemo<[number, number][]>(() => {
+    const accepted = activity.points.filter((p) => !p.isFilteredOut);
+    if (accepted.length >= 2) {
+      return accepted.map((p) => [p.lng, p.lat]);
+    }
+    if (activity.summaryPolyline) {
+      return decodePolyline(activity.summaryPolyline).map(([lat, lng]) => [lng, lat]);
+    }
+    return [];
+  }, [activity.points, activity.summaryPolyline]);
+
+  const elevationSeries = React.useMemo(() => {
+    const pts = activity.points.filter((p) => !p.isFilteredOut && p.altitudeM !== null);
+    if (pts.length < 2) return [];
+    const step = Math.max(1, Math.floor(pts.length / 80));
+    const sampled = [];
+    for (let i = 0; i < pts.length; i += step) {
+      sampled.push({
+        idx: i,
+        label: pts[i].recordedAt.slice(11, 16),
+        altitude: Math.round(pts[i].altitudeM!),
+      });
+    }
+    return sampled;
+  }, [activity.points]);
+
+  // Route Replay state
+  const [replayPlaying, setReplayPlaying] = React.useState(false);
+  const [replayIndex, setReplayIndex] = React.useState<number | null>(null);
+
+  React.useEffect(() => {
+    if (!replayPlaying || coords.length < 2) return;
+    const stepSize = Math.max(1, Math.floor(coords.length / 120));
+    const timer = window.setInterval(() => {
+      setReplayIndex((prev) => {
+        const next = (prev ?? 0) + stepSize;
+        if (next >= coords.length - 1) {
+          setReplayPlaying(false);
+          return coords.length - 1;
+        }
+        return next;
+      });
+    }, 80);
+    return () => window.clearInterval(timer);
+  }, [replayPlaying, coords.length]);
+
+  // Social Likes & Comments state
+  const [liked, setLiked] = React.useState(Boolean(activity.likedByMe));
+  const [likeCount, setLikeCount] = React.useState(activity.likeCount ?? 0);
+  const [comments, setComments] = React.useState<ActivityComment[]>(activity.comments ?? []);
+  const [commentText, setCommentText] = React.useState("");
+  const [postingComment, setPostingComment] = React.useState(false);
+
+  // Weather, GAP & Auto Post-Activity Debrief state
+  const [weather, setWeather] = React.useState(activity.weatherData ?? null);
+  const [debrief, setDebrief] = React.useState(activity.aiDebrief ?? null);
+  const [gapPace, setGapPace] = React.useState(activity.gradeAdjustedPaceSecPerKm ?? null);
+  const [refreshingDebrief, setRefreshingDebrief] = React.useState(false);
+
+  const handleRefreshDebrief = async () => {
+    setRefreshingDebrief(true);
+    try {
+      const res = await fetch(`/api/activities/${activity.id}/debrief`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || "Could not refresh weather & debrief.");
+        return;
+      }
+      setWeather(data.weather);
+      setDebrief(data.debrief);
+      setGapPace(data.gradeAdjustedPaceSecPerKm);
+      toast.success("Weather, GAP & coaching debrief updated!");
+    } finally {
+      setRefreshingDebrief(false);
+    }
+  };
+
+  const hrZoneData = React.useMemo(() => {
+    const z = activity.hrZoneSeconds;
+    if (!z) return [];
+    return [
+      { zone: "Z1", mins: Number((z.z1 / 60).toFixed(1)) },
+      { zone: "Z2", mins: Number((z.z2 / 60).toFixed(1)) },
+      { zone: "Z3", mins: Number((z.z3 / 60).toFixed(1)) },
+      { zone: "Z4", mins: Number((z.z4 / 60).toFixed(1)) },
+      { zone: "Z5", mins: Number((z.z5 / 60).toFixed(1)) },
+    ];
+  }, [activity.hrZoneSeconds]);
+
+  const handleToggleLike = async () => {
+    const res = await fetch(`/api/social/activities/${activity.id}/like`, { method: "POST" });
+    if (!res.ok) {
+      toast.error("Unable to update like.");
+      return;
+    }
+    const data = await res.json();
+    setLiked(data.liked);
+    setLikeCount((c) => (data.liked ? c + 1 : Math.max(0, c - 1)));
+  };
+
+  const handlePostComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!commentText.trim()) return;
+    setPostingComment(true);
+    try {
+      const res = await fetch(`/api/social/activities/${activity.id}/comments`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: commentText.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || "Could not post comment.");
+        return;
+      }
+      setComments((prev) => [...prev, data.comment]);
+      setCommentText("");
+    } finally {
+      setPostingComment(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!window.confirm("Delete this activity permanently? All GPS points and splits will be removed.")) {
+      return;
+    }
+    const res = await fetch(`/api/activities/${activity.id}`, { method: "DELETE" });
+    if (res.ok) {
+      toast.success("Activity deleted.");
+      router.push("/activities");
+      router.refresh();
+    } else {
+      toast.error("Failed to delete activity.");
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="space-y-3">
+        <Link
+          href="/activities"
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+          Back to Activities
+        </Link>
+
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="default" className="uppercase">
+                {sportFullLabel(activity.sportType)}
+              </Badge>
+              <Badge variant="secondary" className="capitalize">
+                {activity.visibility}
+              </Badge>
+              {activity.gpsQualityScore !== null && (
+                <Badge
+                  variant={
+                    activity.gpsQualityScore >= 80
+                      ? "accent"
+                      : activity.gpsQualityScore >= 55
+                        ? "warning"
+                        : "destructive"
+                  }
+                >
+                  GPS Quality {activity.gpsQualityScore}/100
+                </Badge>
+              )}
+              {activity.privacyTrimmed && (
+                <Badge variant="info">
+                  <Shield className="h-3 w-3" />
+                  Privacy Zone Trimmed
+                </Badge>
+              )}
+            </div>
+            <h1 className="font-display text-4xl font-bold uppercase tracking-tight text-white">
+              {activity.title}
+            </h1>
+            <p className="text-sm text-muted-foreground">
+              {formatDateTime(activity.startedAt)}
+              {activity.author ? ` · ${activity.author.displayName}` : ""}
+            </p>
+            {activity.description && (
+              <p className="max-w-2xl pt-1 text-sm text-foreground/90">
+                {activity.description}
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <Button asChild size="sm">
+              <Link href={`/coach?activityId=${activity.id}`}>
+                <Bot className="h-4 w-4" />
+                Analyze with AI
+              </Link>
+            </Button>
+            <ShareCardButton activity={activity} unit={unit} />
+            {isOwner && (
+              <>
+                <Button asChild variant="secondary" size="sm">
+                  <a href={`/api/activities/${activity.id}/export`}>
+                    <Download className="h-4 w-4" />
+                    Export GPX
+                  </a>
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={handleDelete}
+                  className="text-red-400 hover:bg-destructive/10 hover:text-red-300"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  Delete
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Primary KPI Grid */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        {[
+          { label: "Distance", value: formatDistance(activity.distanceMeters, unit), tag: "Calculated" },
+          { label: "Moving Time", value: formatDuration(activity.movingTimeSec), tag: "Calculated" },
+          { label: "Avg Pace", value: `${formatPace(activity.avgPaceSecPerKm, unit)}/${unit}`, tag: "Calculated", accent: true },
+          { label: gapPace ? "GAP Pace" : "Avg Speed", value: gapPace ? `${formatPace(gapPace, unit)}/${unit}` : formatSpeed(activity.avgSpeedMps, unit), tag: gapPace ? "Grade-Adjusted" : "Calculated" },
+          { label: "Elev Gain", value: formatElevation(activity.elevationGainM, unit), tag: activity.minAltitudeM !== null ? "Measured" : "Unavailable" },
+          {
+            label: activity.avgHeartRate ? "Avg HR" : "Calories",
+            value: activity.avgHeartRate
+              ? `${activity.avgHeartRate} bpm`
+              : activity.estimatedCalories
+                ? `~${activity.estimatedCalories} kcal`
+                : "—",
+            tag: activity.avgHeartRate ? "Measured" : "Estimated",
+          },
+        ].map((item) => (
+          <Card key={item.label} className="border-border-strong">
+            <CardContent className="p-4">
+              <p className="text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
+                {item.label}
+              </p>
+              <p
+                className={`metric-value mt-1 text-2xl font-bold ${
+                  item.accent ? "text-accent" : "text-white"
+                }`}
+              >
+                {item.value}
+              </p>
+              <p className="mt-0.5 text-[10px] text-muted-foreground">{item.tag}</p>
+            </CardContent>
+          </Card>
+        ))}
+      </div>
+
+      {/* Weather, RPE & Auto Post-Activity Debrief */}
+      <Card className="border-primary/35 bg-gradient-to-br from-primary/10 via-card to-card">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-2">
+          <CardTitle className="flex items-center gap-2 font-display text-xl uppercase text-white">
+            <Sparkles className="h-5 w-5 text-primary" />
+            {debrief?.headline || "Post-Activity Debrief & Environment"}
+          </CardTitle>
+          <div className="flex items-center gap-2">
+            {activity.rpe && <Badge variant="warning">RPE {activity.rpe}/10</Badge>}
+            {activity.trimpLoad ? <Badge variant="info">TRIMP {activity.trimpLoad}</Badge> : null}
+            {isOwner && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={handleRefreshDebrief}
+                disabled={refreshingDebrief}
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${refreshingDebrief ? "animate-spin" : ""}`} />
+                {debrief ? "Refresh" : "Enrich Weather & Debrief"}
+              </Button>
+            )}
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-3 text-xs leading-relaxed">
+          {weather && (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-surface px-3 py-2 text-foreground/90">
+              <CloudSun className="h-4 w-4 text-warning" />
+              <span className="font-semibold">{weather.condition}</span>
+              {weather.temperatureC !== null && <span>{weather.temperatureC}°C</span>}
+              {weather.humidityPct !== null && <span>· {weather.humidityPct}% RH</span>}
+              {weather.windSpeedKmh !== null && <span>· {weather.windSpeedKmh} km/h wind</span>}
+              {weather.usAqi !== null && <span>· US AQI {weather.usAqi}</span>}
+              <span className="ml-auto text-[10px] text-muted-foreground">Open-Meteo</span>
+            </div>
+          )}
+
+          {debrief ? (
+            <div className="space-y-2 text-foreground/90">
+              <p>{debrief.pacingAssessment}</p>
+              {debrief.environmentNote && <p className="text-muted-foreground">{debrief.environmentNote}</p>}
+              <p className="rounded-lg border border-accent/25 bg-accent/10 px-3 py-2 text-emerald-200">
+                {debrief.recoveryAdvice}
+              </p>
+            </div>
+          ) : (
+            <p className="text-muted-foreground">
+              Click <strong>Enrich Weather &amp; Debrief</strong> to pull real Open-Meteo
+              weather/AQI for this route and compute pacing fade, GAP, and recovery advice.
+            </p>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Heart Rate Zone Distribution (only shown when measured HR exists) */}
+      {hrZoneData.length > 0 && (
+        <Card className="border-border-strong">
+          <CardHeader className="flex flex-row items-center justify-between pb-2">
+            <CardTitle className="flex items-center gap-2 font-display text-xl uppercase">
+              <HeartPulse className="h-5 w-5 text-primary" />
+              Heart Rate Zones (Minutes)
+            </CardTitle>
+            {activity.cardiacDriftPct !== null && activity.cardiacDriftPct !== undefined && (
+              <Badge variant={activity.cardiacDriftPct > 5 ? "warning" : "accent"}>
+                Cardiac Drift {activity.cardiacDriftPct > 0 ? "+" : ""}
+                {activity.cardiacDriftPct}%
+              </Badge>
+            )}
+          </CardHeader>
+          <CardContent>
+            <div className="h-44 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={hrZoneData}>
+                  <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
+                  <XAxis dataKey="zone" stroke="#64748B" fontSize={11} />
+                  <YAxis stroke="#64748B" fontSize={11} unit="m" />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: "#141D2F",
+                      border: "1px solid rgba(255,255,255,0.12)",
+                      borderRadius: "10px",
+                      fontSize: "12px",
+                    }}
+                  />
+                  <Bar dataKey="mins" name="Minutes" fill="#EA580C" radius={[6, 6, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Interactive Map + Route Replay Scrubber */}
+      <Card className="overflow-hidden border-border-strong">
+        <CardHeader className="flex flex-row items-center justify-between border-b border-border py-3">
+          <CardTitle className="font-display text-xl uppercase">Route &amp; Replay</CardTitle>
+          {coords.length >= 2 && (
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  if (replayIndex === null || replayIndex >= coords.length - 1) {
+                    setReplayIndex(0);
+                  }
+                  setReplayPlaying((p) => !p);
+                }}
+              >
+                {replayPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                {replayPlaying ? "Pause" : "Replay"}
+              </Button>
+            </div>
+          )}
+        </CardHeader>
+        <RouteMap
+          coordinates={coords}
+          replayIndex={replayIndex}
+          color={sportColor(activity.sportType)}
+          className="h-[340px] w-full rounded-none sm:h-[420px]"
+        />
+        {coords.length >= 2 && (
+          <div className="flex items-center gap-3 border-t border-border bg-surface px-4 py-3">
+            <span className="text-[11px] font-medium text-muted-foreground tabular-nums">
+              {replayIndex !== null ? `${Math.round((replayIndex / (coords.length - 1)) * 100)}%` : "0%"}
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={coords.length - 1}
+              value={replayIndex ?? 0}
+              onChange={(e) => {
+                setReplayPlaying(false);
+                setReplayIndex(Number(e.target.value));
+              }}
+              aria-label="Replay route progress"
+              className="h-1.5 flex-1 cursor-pointer appearance-none rounded-lg bg-muted accent-primary"
+            />
+            <span className="text-[11px] text-muted-foreground tabular-nums">
+              {coords.length} pts
+            </span>
+          </div>
+        )}
+      </Card>
+
+      {/* Splits & Elevation Profile */}
+      <div className="grid gap-6 lg:grid-cols-12">
+        <Card className="lg:col-span-6">
+          <CardHeader>
+            <CardTitle className="font-display text-2xl uppercase">Kilometer Splits</CardTitle>
+          </CardHeader>
+          <CardContent>
+            {activity.splits.length === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                No splits available for this activity (minimum 25 m required).
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs tabular-nums">
+                  <thead className="border-b border-border text-[10px] uppercase tracking-wider text-muted-foreground">
+                    <tr>
+                      <th className="py-2 pr-3">KM</th>
+                      <th className="py-2 pr-3">Dist</th>
+                      <th className="py-2 pr-3">Pace</th>
+                      <th className="py-2 pr-3">Elev</th>
+                      <th className="py-2">Time</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border/60">
+                    {activity.splits.map((s) => (
+                      <tr key={s.splitNumber}>
+                        <td className="py-2.5 pr-3 font-semibold text-white">
+                          {s.splitNumber}
+                        </td>
+                        <td className="py-2.5 pr-3 text-muted-foreground">
+                          {formatDistance(s.distanceMeters, unit, 2)}
+                        </td>
+                        <td className="py-2.5 pr-3 font-semibold text-accent">
+                          {formatPace(s.avgPaceSecPerKm, unit)}/{unit}
+                        </td>
+                        <td className="py-2.5 pr-3 text-muted-foreground">
+                          {s.elevationDeltaM > 0 ? "+" : ""}
+                          {Math.round(s.elevationDeltaM)} m
+                        </td>
+                        <td className="py-2.5 text-muted-foreground">
+                          {formatDuration(s.movingTimeSec || s.elapsedTimeSec)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card className="lg:col-span-6">
+          <CardHeader>
+            <CardTitle className="font-display text-2xl uppercase">Elevation Profile</CardTitle>
+          </CardHeader>
+          <CardContent>
+            {elevationSeries.length < 2 ? (
+              <div className="flex h-52 items-center justify-center rounded-xl border border-dashed border-border bg-surface/60 p-4 text-center text-xs text-muted-foreground">
+                Altitude data was not reported by the recording device for this activity.
+              </div>
+            ) : (
+              <div className="h-56 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={elevationSeries}>
+                    <defs>
+                      <linearGradient id="elevFill" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#EA580C" stopOpacity={0.45} />
+                        <stop offset="95%" stopColor="#EA580C" stopOpacity={0.02} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
+                    <XAxis dataKey="label" stroke="#64748B" fontSize={11} />
+                    <YAxis stroke="#64748B" fontSize={11} unit="m" />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: "#141D2F",
+                        border: "1px solid rgba(255,255,255,0.12)",
+                        borderRadius: "10px",
+                        fontSize: "12px",
+                      }}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="altitude"
+                      stroke="#EA580C"
+                      strokeWidth={2}
+                      fill="url(#elevFill)"
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Transparency / Missing Data Diagnostics */}
+      {activity.missingDataNotes.length > 0 && (
+        <Card className="border-border bg-surface/70">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
+              Data Quality &amp; Sensor Notes
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {activity.missingDataNotes.map((note, idx) => (
+              <div
+                key={`${note.code}-${idx}`}
+                className="flex items-start gap-2.5 text-xs text-muted-foreground"
+              >
+                {note.severity === "warning" ? (
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" />
+                ) : (
+                  <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-info" />
+                )}
+                <span>{note.message}</span>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Likes & Comments */}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between pb-3">
+          <CardTitle className="font-display text-2xl uppercase">Kudos &amp; Comments</CardTitle>
+          <Button
+            variant={liked ? "default" : "secondary"}
+            size="sm"
+            onClick={handleToggleLike}
+          >
+            <Heart className={`h-4 w-4 ${liked ? "fill-current" : ""}`} />
+            {likeCount}
+          </Button>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {comments.length === 0 ? (
+            <p className="flex items-center gap-2 text-xs text-muted-foreground">
+              <MessageSquare className="h-3.5 w-3.5" />
+              No comments yet. Be the first to encourage this effort.
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {comments.map((c) => (
+                <div key={c.id} className="rounded-xl border border-border bg-surface p-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-white">{c.author.displayName}</span>
+                    <span className="text-muted-foreground">{formatDateTime(c.createdAt)}</span>
+                  </div>
+                  <p className="mt-1 text-foreground/90">{c.content}</p>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <form onSubmit={handlePostComment} className="flex gap-2">
+            <Input
+              placeholder="Write a comment..."
+              value={commentText}
+              onChange={(e) => setCommentText(e.target.value)}
+              maxLength={1000}
+            />
+            <Button type="submit" disabled={postingComment || !commentText.trim()}>
+              <Send className="h-4 w-4" />
+            </Button>
+          </form>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
