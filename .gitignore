@@ -24,3 +24,6 @@
 *.tsbuildinfo
 next-env.d.ts
 .vercel
+
+# Generated native Android folder (compiled in GitHub Actions cloud runner)
+/android

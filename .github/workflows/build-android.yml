@@ -1,0 +1,67 @@
+name: Build STRIDE AI Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: "Live Vercel URL loaded by the Android app"
+        required: false
+        default: "https://get-fit-asap.vercel.app"
+  push:
+    branches: [main, master]
+    paths:
+      - "capacitor.config.ts"
+      - "capacitor-web/**"
+      - "scripts/configure-android-manifest.mjs"
+      - ".github/workflows/build-android.yml"
+      - "package.json"
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CAPACITOR_SERVER_URL: ${{ github.event.inputs.server_url || 'https://get-fit-asap.vercel.app' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Android Capacitor project
+        run: |
+          rm -rf android
+          npx cap add android
+          node scripts/configure-android-manifest.mjs
+          npx cap sync android
+
+      - name: Build installable debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload STRIDE AI Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: STRIDE-AI-Android-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 90
+          if-no-files-found: error

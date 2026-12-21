@@ -49,6 +49,12 @@ import {
   registerBackgroundSyncTag,
   syncSessionBatch,
 } from "@/features/gps/sync";
+import {
+  isNativeBackgroundGpsAvailable,
+  openNativeLocationSettings,
+  startNativeBackgroundGps,
+  stopNativeBackgroundGps,
+} from "@/features/gps/native-bg";
 import { announceSplitCue, speakCue } from "@/features/sensors/audio-cues";
 import {
   BluetoothHeartRateMonitor,
@@ -93,6 +99,8 @@ export function LiveTracker({
   const store = useTrackingStore();
 
   const watchIdRef = React.useRef<number | null>(null);
+  const nativeWatcherIdRef = React.useRef<string | null>(null);
+  const [isNativeBg, setIsNativeBg] = React.useState(false);
   const wakeLockRef = React.useRef<{
     release: () => Promise<void>;
     addEventListener?: (type: string, cb: () => void) => void;
@@ -157,6 +165,7 @@ export function LiveTracker({
 
   React.useEffect(() => {
     setBleSupported(isWebBluetoothSupported());
+    setIsNativeBg(isNativeBackgroundGpsAvailable());
     bleMonitorRef.current = new BluetoothHeartRateMonitor();
     return () => {
       bleMonitorRef.current?.disconnect();
@@ -217,6 +226,14 @@ export function LiveTracker({
     const onVisibilityChange = () => {
       const s = useTrackingStore.getState();
       if (s.status !== "recording" && s.status !== "interrupted") return;
+      // Inside the Capacitor Android APK, the OS Foreground Location Service keeps
+      // recording while the screen is locked — do not mark the session interrupted!
+      if (isNativeBackgroundGpsAvailable() && nativeWatcherIdRef.current) {
+        if (!document.hidden) {
+          void flushSyncQueue();
+        }
+        return;
+      }
       if (document.hidden) {
         s.markInterrupted(Date.now(), "visibility_hidden");
         s.setVisibilityWarning(true);
@@ -247,6 +264,10 @@ export function LiveTracker({
     return () => {
       if (watchIdRef.current !== null && typeof navigator !== "undefined") {
         navigator.geolocation?.clearWatch(watchIdRef.current);
+      }
+      if (nativeWatcherIdRef.current) {
+        void stopNativeBackgroundGps(nativeWatcherIdRef.current);
+        nativeWatcherIdRef.current = null;
       }
       if (syncTimerRef.current !== null) window.clearInterval(syncTimerRef.current);
       if (beaconTimerRef.current !== null) window.clearInterval(beaconTimerRef.current);
@@ -408,6 +429,10 @@ export function LiveTracker({
       navigator.geolocation?.clearWatch(watchIdRef.current);
       watchIdRef.current = null;
     }
+    if (nativeWatcherIdRef.current) {
+      void stopNativeBackgroundGps(nativeWatcherIdRef.current);
+      nativeWatcherIdRef.current = null;
+    }
     if (syncTimerRef.current !== null) {
       window.clearInterval(syncTimerRef.current);
       syncTimerRef.current = null;
@@ -564,16 +589,73 @@ export function LiveTracker({
   };
 
   const startGpsWatch = () => {
+    stopGpsWatch();
+    store.setGpsStatus("searching");
+    lastFixAtMsRef.current = Date.now();
+
+    // NATIVE ANDROID/iOS FOREGROUND LOCATION SERVICE (works 100% with screen locked!)
+    if (isNativeBackgroundGpsAvailable()) {
+      const sport = useTrackingStore.getState().sportType;
+      const sportName = sport.charAt(0).toUpperCase() + sport.slice(1);
+      void startNativeBackgroundGps({
+        title: `STRIDE AI · Recording ${sportName}`,
+        message: "GPS tracking stays active even when your screen is locked.",
+        distanceFilterMeters: 2,
+        onLocation: (loc) => {
+          // Adapt native location to GeolocationPosition shape so both paths share the exact same pipeline
+          const adapted = {
+            timestamp: loc.time || Date.now(),
+            coords: {
+              latitude: loc.latitude,
+              longitude: loc.longitude,
+              accuracy: loc.accuracy,
+              altitude: loc.altitude,
+              altitudeAccuracy: loc.altitudeAccuracy,
+              heading: loc.bearing,
+              speed: loc.speed,
+            },
+          } as GeolocationPosition;
+          handleGpsPosition(adapted);
+        },
+        onError: (err) => {
+          const s = useTrackingStore.getState();
+          if (err.code === "NOT_AUTHORIZED") {
+            s.setGpsStatus(
+              "denied",
+              "Location permission required. Allow 'All the time' location access in Android Settings."
+            );
+            s.pauseSession(Date.now());
+            stopGpsWatch();
+            toast.error("Grant background location permission in Settings.");
+            void openNativeLocationSettings();
+          } else {
+            s.setGpsStatus("weak", err.message || "Waiting for native GPS fix...");
+          }
+        },
+      })
+        .then((watcherId) => {
+          nativeWatcherIdRef.current = watcherId;
+        })
+        .catch((err) => {
+          store.setGpsStatus(
+            "error",
+            err instanceof Error ? err.message : "Could not start native background GPS."
+          );
+        });
+
+      syncTimerRef.current = window.setInterval(() => {
+        void flushSyncQueue();
+      }, 15_000);
+      return;
+    }
+
     if (!("geolocation" in navigator)) {
       store.setGpsStatus("error", "This browser does not support the Geolocation API.");
       toast.error("Geolocation API is not available on this device.");
       return;
     }
 
-    stopGpsWatch();
-    store.setGpsStatus("searching");
     void requestWakeLock();
-    lastFixAtMsRef.current = Date.now();
 
     watchIdRef.current = navigator.geolocation.watchPosition(
       handleGpsPosition,
@@ -830,6 +912,13 @@ export function LiveTracker({
             {store.isOnline ? <Wifi className="h-3.5 w-3.5 text-accent" /> : <CloudOff className="h-3.5 w-3.5" />}
             {store.isOnline ? "Online" : "Offline"}
           </Badge>
+
+          {isNativeBg && (
+            <Badge variant="accent" className="px-2.5 py-1">
+              <Lock className="h-3 w-3" />
+              Native BG GPS
+            </Badge>
+          )}
 
           {isActive && (
             <Badge variant={store.unsyncedCount > 0 ? "warning" : "accent"} className="px-2.5 py-1">
