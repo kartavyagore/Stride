@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/supabase/server";
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function POST(
   _request: Request,
   context: { params: Promise<{ id: string }> }
@@ -11,6 +13,9 @@ export async function POST(
   }
 
   const { id } = await context.params;
+  if (!UUID_RE.test(id)) {
+    return NextResponse.json({ error: "Invalid challenge ID." }, { status: 400 });
+  }
   const { error } = await supabase.from("challenge_participants").upsert(
     {
       challenge_id: id,

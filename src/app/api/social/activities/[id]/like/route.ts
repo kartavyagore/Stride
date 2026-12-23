@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/supabase/server";
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function POST(
   _request: Request,
   context: { params: Promise<{ id: string }> }
@@ -11,29 +13,37 @@ export async function POST(
   }
 
   const { id } = await context.params;
-  const { data: existing } = await supabase
+  if (!UUID_RE.test(id)) {
+    return NextResponse.json({ error: "Invalid activity ID." }, { status: 400 });
+  }
+
+  // Atomic delete-first toggle: if a row was deleted we unliked; otherwise insert
+  const { data: deleted, error: delErr } = await supabase
     .from("activity_likes")
-    .select("activity_id")
+    .delete()
     .eq("activity_id", id)
     .eq("user_id", user.id)
+    .select("activity_id")
     .maybeSingle();
 
-  if (existing) {
-    await supabase
-      .from("activity_likes")
-      .delete()
-      .eq("activity_id", id)
-      .eq("user_id", user.id);
+  if (delErr) {
+    return NextResponse.json({ error: delErr.message }, { status: 500 });
+  }
+  if (deleted) {
     return NextResponse.json({ liked: false });
   }
 
-  const { error } = await supabase.from("activity_likes").insert({
+  const { error: insErr } = await supabase.from("activity_likes").insert({
     activity_id: id,
     user_id: user.id,
   });
 
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 400 });
+  if (insErr) {
+    // Concurrent double-click won the insert race — treat as liked
+    if (insErr.code === "23505") {
+      return NextResponse.json({ liked: true });
+    }
+    return NextResponse.json({ error: insErr.message }, { status: 400 });
   }
 
   return NextResponse.json({ liked: true });

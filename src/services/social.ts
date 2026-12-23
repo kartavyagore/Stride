@@ -1,6 +1,37 @@
 import { decodePolyline, encodePolyline, trimRouteForPrivacy } from "@/features/gps/engine";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import type { ActivitySummary, Challenge, SportType, VisibilityLevel } from "@/types/domain";
+import type {
+  ActivitySummary,
+  Challenge,
+  MissingDataNote,
+  SportType,
+  VisibilityLevel,
+} from "@/types/domain";
+
+const PAGE_SIZE = 1000;
+
+async function fetchAllRows<T>(
+  buildPage: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>
+): Promise<T[]> {
+  const out: T[] = [];
+  for (let offset = 0; offset < 50_000; offset += PAGE_SIZE) {
+    const { data, error } = await buildPage(offset, offset + PAGE_SIZE - 1);
+    if (error) {
+      console.error("[social] paginated query failed:", error.message);
+      break;
+    }
+    if (!data || data.length === 0) break;
+    out.push(...data);
+    if (data.length < PAGE_SIZE) break;
+  }
+  return out;
+}
+
+function toNullableNumber(val: unknown): number | null {
+  if (val === null || val === undefined) return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
 
 export async function getSocialFeed(
   viewerUserId: string,
@@ -9,6 +40,8 @@ export async function getSocialFeed(
   const supabase = await createSupabaseServerClient();
   if (!supabase) return [];
 
+  const safeLimit = Number.isFinite(limit) ? Math.min(100, Math.max(1, Math.floor(limit))) : 25;
+
   const { data, error } = await supabase
     .from("activities")
     .select(
@@ -16,30 +49,43 @@ export async function getSocialFeed(
     )
     .eq("status", "completed")
     .order("started_at", { ascending: false })
-    .limit(limit);
+    .limit(safeLimit);
 
-  if (error || !data) return [];
+  if (error || !data) {
+    if (error) console.error("[getSocialFeed] query failed:", error.message);
+    return [];
+  }
 
   const ids = data.map((r) => String(r.id));
-  const [{ data: likes }, { data: comments }] = await Promise.all([
-    ids.length
-      ? supabase.from("activity_likes").select("activity_id, user_id").in("activity_id", ids)
-      : Promise.resolve({ data: [] }),
-    ids.length
-      ? supabase.from("activity_comments").select("activity_id").in("activity_id", ids)
-      : Promise.resolve({ data: [] }),
-  ]);
+  const [likes, comments] = ids.length
+    ? await Promise.all([
+        fetchAllRows<{ activity_id: string; user_id: string }>((from, to) =>
+          supabase
+            .from("activity_likes")
+            .select("activity_id, user_id")
+            .in("activity_id", ids)
+            .range(from, to)
+        ),
+        fetchAllRows<{ activity_id: string }>((from, to) =>
+          supabase
+            .from("activity_comments")
+            .select("activity_id")
+            .in("activity_id", ids)
+            .range(from, to)
+        ),
+      ])
+    : [[], []];
 
   const likeCounts = new Map<string, number>();
   const likedByMe = new Set<string>();
-  for (const l of likes ?? []) {
+  for (const l of likes) {
     const aid = String(l.activity_id);
     likeCounts.set(aid, (likeCounts.get(aid) ?? 0) + 1);
     if (String(l.user_id) === viewerUserId) likedByMe.add(aid);
   }
 
   const commentCounts = new Map<string, number>();
-  for (const c of comments ?? []) {
+  for (const c of comments) {
     const aid = String(c.activity_id);
     commentCounts.set(aid, (commentCounts.get(aid) ?? 0) + 1);
   }
@@ -53,9 +99,15 @@ export async function getSocialFeed(
     let privacyTrimmed = false;
 
     if (!isOwner && summaryPolyline) {
-      const trimmed = trimRouteForPrivacy(decodePolyline(summaryPolyline), privacyZone);
-      summaryPolyline = trimmed.coords.length >= 2 ? encodePolyline(trimmed.coords) : null;
-      privacyTrimmed = trimmed.trimmed;
+      if (!p) {
+        // Fail-closed: hide route geometry if owner profile/privacy settings failed to join
+        summaryPolyline = null;
+        privacyTrimmed = true;
+      } else {
+        const trimmed = trimRouteForPrivacy(decodePolyline(summaryPolyline), privacyZone);
+        summaryPolyline = trimmed.coords.length >= 2 ? encodePolyline(trimmed.coords) : null;
+        privacyTrimmed = trimmed.trimmed;
+      }
     }
 
     const id = String(r.id);
@@ -77,22 +129,33 @@ export async function getSocialFeed(
       distanceMeters: Number(r.distance_meters ?? 0),
       elevationGainM: Number(r.elevation_gain_m ?? 0),
       elevationLossM: Number(r.elevation_loss_m ?? 0),
-      minAltitudeM: r.min_altitude_m !== null ? Number(r.min_altitude_m) : null,
-      maxAltitudeM: r.max_altitude_m !== null ? Number(r.max_altitude_m) : null,
+      minAltitudeM: toNullableNumber(r.min_altitude_m),
+      maxAltitudeM: toNullableNumber(r.max_altitude_m),
       avgSpeedMps: Number(r.avg_speed_mps ?? 0),
       maxSpeedMps: Number(r.max_speed_mps ?? 0),
-      avgPaceSecPerKm: r.avg_pace_sec_per_km !== null ? Number(r.avg_pace_sec_per_km) : null,
-      bestPaceSecPerKm: r.best_pace_sec_per_km !== null ? Number(r.best_pace_sec_per_km) : null,
-      avgHeartRate: r.avg_heart_rate !== null ? Number(r.avg_heart_rate) : null,
-      maxHeartRate: r.max_heart_rate !== null ? Number(r.max_heart_rate) : null,
-      estimatedCalories: r.estimated_calories !== null ? Number(r.estimated_calories) : null,
+      avgPaceSecPerKm: toNullableNumber(r.avg_pace_sec_per_km),
+      bestPaceSecPerKm: toNullableNumber(r.best_pace_sec_per_km),
+      avgHeartRate: toNullableNumber(r.avg_heart_rate),
+      maxHeartRate: toNullableNumber(r.max_heart_rate),
+      estimatedCalories: toNullableNumber(r.estimated_calories),
       summaryPolyline,
       pointCount: Number(r.point_count ?? 0),
       filteredPointCount: Number(r.filtered_point_count ?? 0),
-      gpsQualityScore: r.gps_quality_score !== null ? Number(r.gps_quality_score) : null,
-      missingDataNotes: [],
+      gpsQualityScore: toNullableNumber(r.gps_quality_score),
+      missingDataNotes: Array.isArray(r.missing_data_notes)
+        ? (r.missing_data_notes as MissingDataNote[])
+        : [],
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
+      rpe: toNullableNumber(r.rpe),
+      gearId: r.gear_id ? String(r.gear_id) : null,
+      weatherData: (r.weather_data as ActivitySummary["weatherData"]) ?? null,
+      aiDebrief: isOwner ? ((r.ai_debrief as ActivitySummary["aiDebrief"]) ?? null) : null,
+      gradeAdjustedPaceSecPerKm: toNullableNumber(r.grade_adjusted_pace_sec_per_km),
+      trimpLoad: toNullableNumber(r.trimp_load),
+      hrZoneSeconds: (r.hr_zone_seconds as ActivitySummary["hrZoneSeconds"]) ?? null,
+      aerobicEfficiency: toNullableNumber(r.aerobic_efficiency),
+      cardiacDriftPct: toNullableNumber(r.cardiac_drift_pct),
       author: p
         ? {
             id: String(p.id),
@@ -118,19 +181,26 @@ export async function listChallengesForUser(viewerUserId: string): Promise<Chall
     .select("*")
     .order("ends_at", { ascending: true });
 
-  if (error || !challenges) return [];
+  if (error || !challenges) {
+    if (error) console.error("[listChallengesForUser] query failed:", error.message);
+    return [];
+  }
 
   const ids = challenges.map((c) => String(c.id));
-  const { data: parts } = ids.length
-    ? await supabase
-        .from("challenge_participants")
-        .select("challenge_id, user_id, progress_value")
-        .in("challenge_id", ids)
-    : { data: [] };
+  const parts = ids.length
+    ? await fetchAllRows<{ challenge_id: string; user_id: string; progress_value: number | null }>(
+        (from, to) =>
+          supabase
+            .from("challenge_participants")
+            .select("challenge_id, user_id, progress_value")
+            .in("challenge_id", ids)
+            .range(from, to)
+      )
+    : [];
 
   const countMap = new Map<string, number>();
   const myProgressMap = new Map<string, number>();
-  for (const p of parts ?? []) {
+  for (const p of parts) {
     const cid = String(p.challenge_id);
     countMap.set(cid, (countMap.get(cid) ?? 0) + 1);
     if (String(p.user_id) === viewerUserId) {

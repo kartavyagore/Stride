@@ -8,16 +8,52 @@ export const maxDuration = 30;
 const BUCKET_NAME = "activity-media";
 const MAX_UPLOAD_BYTES = 4 * 1024 * 1024; // 4 MB (fits safely inside Vercel serverless limit)
 const ALLOWED_MIME = new Set(["image/jpeg", "image/png", "image/webp"]);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_CAS_RETRIES = 4;
+
+function matchesImageMagicBytes(buf: Buffer, mime: string): boolean {
+  if (buf.length < 12) return false;
+  if (mime === "image/jpeg") {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (mime === "image/png") {
+    return (
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    );
+  }
+  if (mime === "image/webp") {
+    return (
+      buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+      buf.subarray(8, 12).toString("ascii") === "WEBP"
+    );
+  }
+  return false;
+}
 
 async function ensureBucketExists(admin: NonNullable<ReturnType<typeof createSupabaseAdminClient>>) {
-  const { data: buckets } = await admin.storage.listBuckets();
+  const { data: buckets, error: listErr } = await admin.storage.listBuckets();
+  if (listErr) {
+    throw new Error(`Failed to verify storage bucket: ${listErr.message}`);
+  }
   const exists = (buckets ?? []).some((b) => b.name === BUCKET_NAME);
   if (!exists) {
-    await admin.storage.createBucket(BUCKET_NAME, {
+    const { error: createErr } = await admin.storage.createBucket(BUCKET_NAME, {
+      // Kept public to preserve compatibility with already-saved public URLs
+      // in ai_debrief.journalPhotos; uploads enforce strict auth + ownership + magic bytes.
       public: true,
       fileSizeLimit: MAX_UPLOAD_BYTES,
       allowedMimeTypes: Array.from(ALLOWED_MIME),
     });
+    if (createErr && !createErr.message.toLowerCase().includes("already exists")) {
+      throw new Error(`Failed to create storage bucket: ${createErr.message}`);
+    }
   }
 }
 
@@ -31,13 +67,13 @@ export async function POST(
   }
 
   const { id } = await context.params;
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+  if (!UUID_RE.test(id)) {
     return NextResponse.json({ error: "Invalid activity ID." }, { status: 400 });
   }
 
   const { data: activity, error: actErr } = await supabase
     .from("activities")
-    .select("id, user_id, ai_debrief, avg_pace_sec_per_km, weather_data")
+    .select("id, user_id, avg_pace_sec_per_km, weather_data")
     .eq("id", id)
     .eq("user_id", user.id)
     .maybeSingle();
@@ -70,6 +106,14 @@ export async function POST(
     return NextResponse.json({ error: "Photo must be under 4 MB." }, { status: 400 });
   }
 
+  const buffer = Buffer.from(await file.arrayBuffer());
+  if (!matchesImageMagicBytes(buffer, file.type)) {
+    return NextResponse.json(
+      { error: "File content does not match the declared image format." },
+      { status: 400 }
+    );
+  }
+
   const captionRaw = String(formData.get("caption") ?? "").trim().slice(0, 200);
   const latRaw = formData.get("lat");
   const lngRaw = formData.get("lng");
@@ -94,12 +138,18 @@ export async function POST(
       ? `${weatherObj.temperatureC}°C ${weatherObj.condition ?? ""}`.trim()
       : null;
 
-  await ensureBucketExists(admin);
+  try {
+    await ensureBucketExists(admin);
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Storage bucket error." },
+      { status: 500 }
+    );
+  }
 
   const ext = file.type === "image/png" ? "png" : file.type === "image/webp" ? "webp" : "jpg";
   const photoId = crypto.randomUUID();
   const storagePath = `${user.id}/${id}/${photoId}.${ext}`;
-  const buffer = Buffer.from(await file.arrayBuffer());
 
   const { error: uploadErr } = await admin.storage
     .from(BUCKET_NAME)
@@ -128,29 +178,58 @@ export async function POST(
     weatherLabel,
   };
 
-  const existingDebrief = (activity.ai_debrief as Record<string, unknown> | null) ?? {};
-  const existingPhotos = Array.isArray(existingDebrief.journalPhotos)
-    ? (existingDebrief.journalPhotos as JournalPhotoPin[])
-    : [];
-  const nextPhotos = [...existingPhotos, newPhoto];
+  // Optimistic CAS retry loop on updated_at to prevent concurrent media/journal overwrites
+  for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
+    const { data: current, error: readErr } = await supabase
+      .from("activities")
+      .select("ai_debrief, updated_at")
+      .eq("id", id)
+      .eq("user_id", user.id)
+      .maybeSingle();
 
-  const { error: saveErr } = await supabase
-    .from("activities")
-    .update({
-      ai_debrief: {
-        ...existingDebrief,
-        journalPhotos: nextPhotos,
-      },
-    })
-    .eq("id", id)
-    .eq("user_id", user.id);
+    if (readErr || !current) {
+      await admin.storage.from(BUCKET_NAME).remove([storagePath]).catch(() => {});
+      return NextResponse.json(
+        { error: readErr?.message || "Activity not found." },
+        { status: readErr ? 500 : 404 }
+      );
+    }
 
-  if (saveErr) {
-    await admin.storage.from(BUCKET_NAME).remove([storagePath]).catch(() => {});
-    return NextResponse.json({ error: saveErr.message }, { status: 500 });
+    const existingDebrief = (current.ai_debrief as Record<string, unknown> | null) ?? {};
+    const existingPhotos = Array.isArray(existingDebrief.journalPhotos)
+      ? (existingDebrief.journalPhotos as JournalPhotoPin[])
+      : [];
+    const nextPhotos = [...existingPhotos, newPhoto];
+
+    const { data: saved, error: saveErr } = await supabase
+      .from("activities")
+      .update({
+        ai_debrief: {
+          ...existingDebrief,
+          journalPhotos: nextPhotos,
+        },
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", id)
+      .eq("user_id", user.id)
+      .eq("updated_at", current.updated_at)
+      .select("id")
+      .maybeSingle();
+
+    if (saveErr) {
+      await admin.storage.from(BUCKET_NAME).remove([storagePath]).catch(() => {});
+      return NextResponse.json({ error: saveErr.message }, { status: 500 });
+    }
+    if (saved) {
+      return NextResponse.json({ ok: true, photo: newPhoto, photos: nextPhotos });
+    }
   }
 
-  return NextResponse.json({ ok: true, photo: newPhoto, photos: nextPhotos });
+  await admin.storage.from(BUCKET_NAME).remove([storagePath]).catch(() => {});
+  return NextResponse.json(
+    { error: "Concurrent update conflict. Please retry uploading the photo." },
+    { status: 409 }
+  );
 }
 
 export async function DELETE(
@@ -163,45 +242,70 @@ export async function DELETE(
   }
 
   const { id } = await context.params;
+  if (!UUID_RE.test(id)) {
+    return NextResponse.json({ error: "Invalid activity ID." }, { status: 400 });
+  }
+
   const { searchParams } = new URL(request.url);
   const photoId = searchParams.get("photoId");
   if (!photoId) {
     return NextResponse.json({ error: "photoId is required." }, { status: 400 });
   }
 
-  const { data: activity } = await supabase
-    .from("activities")
-    .select("id, ai_debrief")
-    .eq("id", id)
-    .eq("user_id", user.id)
-    .maybeSingle();
+  for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
+    const { data: activity, error: readErr } = await supabase
+      .from("activities")
+      .select("id, ai_debrief, updated_at")
+      .eq("id", id)
+      .eq("user_id", user.id)
+      .maybeSingle();
 
-  if (!activity) {
-    return NextResponse.json({ error: "Activity not found." }, { status: 404 });
+    if (readErr) {
+      return NextResponse.json({ error: readErr.message }, { status: 500 });
+    }
+    if (!activity) {
+      return NextResponse.json({ error: "Activity not found." }, { status: 404 });
+    }
+
+    const existingDebrief = (activity.ai_debrief as Record<string, unknown> | null) ?? {};
+    const existingPhotos = Array.isArray(existingDebrief.journalPhotos)
+      ? (existingDebrief.journalPhotos as JournalPhotoPin[])
+      : [];
+    const target = existingPhotos.find((p) => p.id === photoId);
+    if (!target) {
+      return NextResponse.json({ error: "Photo not found." }, { status: 404 });
+    }
+    const nextPhotos = existingPhotos.filter((p) => p.id !== photoId);
+
+    const { data: updated, error: updateErr } = await supabase
+      .from("activities")
+      .update({
+        ai_debrief: {
+          ...existingDebrief,
+          journalPhotos: nextPhotos,
+        },
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", id)
+      .eq("user_id", user.id)
+      .eq("updated_at", activity.updated_at)
+      .select("id")
+      .maybeSingle();
+
+    if (updateErr) {
+      return NextResponse.json({ error: updateErr.message }, { status: 500 });
+    }
+    if (updated) {
+      if (target.storagePath) {
+        const admin = createSupabaseAdminClient();
+        await admin?.storage.from(BUCKET_NAME).remove([target.storagePath]).catch(() => {});
+      }
+      return NextResponse.json({ ok: true, photos: nextPhotos });
+    }
   }
 
-  const existingDebrief = (activity.ai_debrief as Record<string, unknown> | null) ?? {};
-  const existingPhotos = Array.isArray(existingDebrief.journalPhotos)
-    ? (existingDebrief.journalPhotos as JournalPhotoPin[])
-    : [];
-  const target = existingPhotos.find((p) => p.id === photoId);
-  const nextPhotos = existingPhotos.filter((p) => p.id !== photoId);
-
-  await supabase
-    .from("activities")
-    .update({
-      ai_debrief: {
-        ...existingDebrief,
-        journalPhotos: nextPhotos,
-      },
-    })
-    .eq("id", id)
-    .eq("user_id", user.id);
-
-  if (target?.storagePath) {
-    const admin = createSupabaseAdminClient();
-    await admin?.storage.from(BUCKET_NAME).remove([target.storagePath]).catch(() => {});
-  }
-
-  return NextResponse.json({ ok: true, photos: nextPhotos });
+  return NextResponse.json(
+    { error: "Concurrent update conflict. Please retry deleting the photo." },
+    { status: 409 }
+  );
 }

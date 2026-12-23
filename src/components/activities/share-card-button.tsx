@@ -411,7 +411,7 @@ function renderPosterToCanvas(
           w: w * 0.64,
           h: isWide ? 240 : h * 0.31,
         },
-        accent.primary,
+        routeColor,
         isWide ? 10 : 14,
         false
       );
@@ -486,8 +486,17 @@ function renderPosterToCanvas(
 
     ctx.fillStyle = "#94A3B8";
     ctx.font = `600 ${isWide ? 22 : 30}px ${bodyFont}`;
+    const galleryStats = [distText, timeText, paceText];
+    if (
+      activity.elevationGainM != null &&
+      Number.isFinite(activity.elevationGainM) &&
+      activity.elevationGainM > 0 &&
+      elevText !== "—"
+    ) {
+      galleryStats.push(`+${elevText}`);
+    }
     ctx.fillText(
-      `${distText}   ·   ${timeText}   ·   ${paceText}   ·   +${elevText}`,
+      galleryStats.join("   ·   "),
       w / 2,
       h - (isWide ? 96 : isStory ? 320 : 190)
     );
@@ -512,8 +521,9 @@ function renderPosterToCanvas(
   ctx.font = `800 ${isWide ? 34 : 44}px ${displayFont}`;
   ctx.fillStyle = "#FFFFFF";
   ctx.fillText("STRIDE", padX, topY);
+  const strideWidth = ctx.measureText("STRIDE ").width;
   ctx.fillStyle = accent.primary;
-  ctx.fillText("AI", padX + (isWide ? 98 : 126), topY);
+  ctx.fillText("AI", padX + strideWidth, topY);
 
   const weatherBadge =
     activity.weatherData?.temperatureC !== null && activity.weatherData?.temperatureC !== undefined
@@ -540,7 +550,7 @@ function renderPosterToCanvas(
     ? { x: 640, y: 120, w: 500, h: 430 }
     : options.style === "photo"
       ? { x: padX, y: isStory ? h * 0.25 : h * 0.21, w: w - padX * 2, h: isStory ? h * 0.34 : h * 0.31 }
-      : { x: padX, y: isStory ? 220 : 168, w: w - padX * 2, h: isStory ? 840 : isSquare ? 420 : 530 };
+      : { x: padX, y: isStory ? 220 : 168, w: w - padX * 2, h: isStory ? 840 : isSquare ? 375 : 530 };
 
   if (pts.length >= 2) {
     drawRoutePath(ctx, pts, routeBox, routeColor, isWide ? 8 : 12, true);
@@ -558,9 +568,9 @@ function renderPosterToCanvas(
       ctx,
       points,
       padX,
-      routeBox.y + routeBox.h - 20,
+      isSquare ? routeBox.y + routeBox.h - 46 : routeBox.y + routeBox.h - 20,
       w - padX * 2,
-      isStory ? 96 : 64,
+      isStory ? 96 : isSquare ? 52 : 64,
       accent.primary
     );
   }
@@ -653,9 +663,32 @@ export function ShareCardButton({
 
   const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
   const photoInputRef = React.useRef<HTMLInputElement | null>(null);
+  const copyImgTimerRef = React.useRef<number | null>(null);
+  const copyTextTimerRef = React.useRef<number | null>(null);
 
   const effort = React.useMemo(() => computeRelativeEffort(activity), [activity]);
   const isNative = React.useMemo(() => isNativeSharePlatform(), []);
+
+  React.useEffect(() => {
+    return () => {
+      if (copyImgTimerRef.current !== null) window.clearTimeout(copyImgTimerRef.current);
+      if (copyTextTimerRef.current !== null) window.clearTimeout(copyTextTimerRef.current);
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
 
   // Wait for Barlow Condensed / Barlow webfont before final canvas draw
   React.useEffect(() => {
@@ -669,17 +702,25 @@ export function ShareCardButton({
     };
   }, [open]);
 
-  // Load selected background photo with CORS enabled
+  // Load selected background photo with CORS enabled & cancellation guard
   React.useEffect(() => {
     if (!bgPhotoUrl) {
       setBgImage(null);
       return;
     }
+    let cancelled = false;
     const img = new window.Image();
     img.crossOrigin = "anonymous";
-    img.onload = () => setBgImage(img);
-    img.onerror = () => setBgImage(null);
+    img.onload = () => {
+      if (!cancelled) setBgImage(img);
+    };
+    img.onerror = () => {
+      if (!cancelled) setBgImage(null);
+    };
     img.src = bgPhotoUrl;
+    return () => {
+      cancelled = true;
+    };
   }, [bgPhotoUrl]);
 
   const shareCaption = React.useMemo(() => {
@@ -761,11 +802,16 @@ export function ShareCardButton({
   };
 
   const handlePlatformShare = async (platform: "whatsapp" | "twitter") => {
-    // Copy caption so user has it ready on WhatsApp/Instagram/X
-    await navigator.clipboard?.writeText(shareCaption).catch(() => {});
+    const isMobileDevice =
+      typeof navigator !== "undefined" &&
+      /android|iphone|ipad|ipod/i.test(navigator.userAgent);
 
-    // On mobile/Android native, ALWAYS open real OS Share Sheet with the actual PNG attached!
-    if (isNative || (typeof navigator !== "undefined" && typeof navigator.share === "function")) {
+    // On native Capacitor or mobile devices, open real OS Share Sheet with PNG attached!
+    if (
+      isNative ||
+      (isMobileDevice && typeof navigator !== "undefined" && typeof navigator.share === "function")
+    ) {
+      await navigator.clipboard?.writeText(shareCaption).catch(() => {});
       await handleRealShare(
         platform === "whatsapp"
           ? "Pick WhatsApp from the share sheet — caption copied!"
@@ -774,21 +820,23 @@ export function ShareCardButton({
       return;
     }
 
-    // Desktop fallback: download the real PNG + open the platform compose window
-    const blob = await getPosterBlob();
-    if (blob) {
-      await sharePosterImage({
-        blob,
-        filename: `stride-ai-${style}-${activity.id.slice(0, 8)}.png`,
-        title: activity.title,
-        text: shareCaption,
-      });
-    }
+    // Desktop: open compose window synchronously within user gesture to avoid popup blockers
     const url =
       platform === "whatsapp"
         ? `https://wa.me/?text=${encodeURIComponent(shareCaption)}`
         : `https://twitter.com/intent/tweet?text=${encodeURIComponent(shareCaption)}`;
     window.open(url, "_blank", "noopener,noreferrer");
+
+    void navigator.clipboard?.writeText(shareCaption).catch(() => {});
+    const blob = await getPosterBlob();
+    if (blob) {
+      const objUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.download = `stride-ai-${style}-${activity.id.slice(0, 8)}.png`;
+      link.href = objUrl;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
+    }
   };
 
   const handleCopyImage = async () => {
@@ -802,7 +850,8 @@ export function ShareCardButton({
       await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
       setCopiedImg(true);
       toast.success("Poster copied! Paste it into WhatsApp, Instagram, or X.");
-      setTimeout(() => setCopiedImg(false), 2000);
+      if (copyImgTimerRef.current !== null) window.clearTimeout(copyImgTimerRef.current);
+      copyImgTimerRef.current = window.setTimeout(() => setCopiedImg(false), 2000);
     } catch {
       toast.error("Could not copy image — tap Share or Download PNG.");
     } finally {
@@ -815,7 +864,8 @@ export function ShareCardButton({
       await navigator.clipboard.writeText(shareCaption);
       setCopiedText(true);
       toast.success("Stats caption copied!");
-      setTimeout(() => setCopiedText(false), 2000);
+      if (copyTextTimerRef.current !== null) window.clearTimeout(copyTextTimerRef.current);
+      copyTextTimerRef.current = window.setTimeout(() => setCopiedText(false), 2000);
     } catch {
       toast.error("Could not copy text.");
     }

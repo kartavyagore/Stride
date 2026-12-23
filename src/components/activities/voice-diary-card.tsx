@@ -18,12 +18,17 @@ const MOODS: Array<{ id: NonNullable<VoiceDiaryNote["mood"]>; label: string }> =
   { id: "sore", label: "Sore" },
 ];
 
+type SpeechRecognitionErrorEventLike = { error?: string; message?: string };
+
 type SpeechRecognitionLike = {
   continuous: boolean;
   interimResults: boolean;
   lang: string;
-  onresult: ((e: { results: ArrayLike<{ 0: { transcript: string }; isFinal: boolean }> }) => void) | null;
-  onerror: (() => void) | null;
+  onresult: ((e: {
+    resultIndex?: number;
+    results: ArrayLike<{ 0: { transcript: string }; isFinal: boolean }>;
+  }) => void) | null;
+  onerror: ((e?: SpeechRecognitionErrorEventLike) => void) | null;
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
@@ -42,6 +47,8 @@ export function VoiceDiaryCard({
 }) {
   const recRef = React.useRef<SpeechRecognitionLike | null>(null);
   const startTimeRef = React.useRef<number>(0);
+  const baseTextRef = React.useRef<string>("");
+  const finalizedTextRef = React.useRef<string>("");
   const [speechSupported, setSpeechSupported] = React.useState(false);
   const [listening, setListening] = React.useState(false);
   const [transcript, setTranscript] = React.useState("");
@@ -82,16 +89,44 @@ export function VoiceDiaryCard({
       rec.continuous = true;
       rec.interimResults = true;
       rec.lang = "en-US";
-      const baseText = transcript ? `${transcript.trim()} ` : "";
+      baseTextRef.current = transcript.trim();
+      finalizedTextRef.current = "";
+
       rec.onresult = (event) => {
-        let spoken = "";
-        for (let i = 0; i < event.results.length; i++) {
-          spoken += event.results[i][0].transcript;
+        const startIdx = typeof event.resultIndex === "number" ? event.resultIndex : 0;
+        let interim = "";
+        for (let i = startIdx; i < event.results.length; i++) {
+          const result = event.results[i];
+          const chunk = result[0]?.transcript?.trim() ?? "";
+          if (!chunk) continue;
+          if (result.isFinal) {
+            // Avoid duplicating identical consecutive chunks on Android Chrome
+            if (!finalizedTextRef.current.endsWith(chunk)) {
+              finalizedTextRef.current = [finalizedTextRef.current, chunk]
+                .filter(Boolean)
+                .join(" ");
+            }
+          } else {
+            interim = [interim, chunk].filter(Boolean).join(" ");
+          }
         }
-        setTranscript((baseText + spoken).trim());
+        const combined = [baseTextRef.current, finalizedTextRef.current, interim]
+          .filter(Boolean)
+          .join(" ");
+        setTranscript(combined);
       };
-      rec.onerror = () => {
+      rec.onerror = (event) => {
         setListening(false);
+        const code = event?.error;
+        if (code === "not-allowed" || code === "service-not-allowed") {
+          toast.error("Microphone permission was denied. Enable mic access in browser/app settings.");
+        } else if (code === "audio-capture") {
+          toast.error("No microphone was detected on this device.");
+        } else if (code === "network") {
+          toast.error("Speech recognition failed due to a network error.");
+        } else if (code && code !== "aborted" && code !== "no-speech") {
+          toast.error(`Microphone error: ${code}. You can type your note below.`);
+        }
       };
       rec.onend = () => {
         setListening(false);
@@ -130,25 +165,33 @@ export function VoiceDiaryCard({
       }
       onNotesChange(data.notes);
       setTranscript("");
+      baseTextRef.current = "";
+      finalizedTextRef.current = "";
       setMood(null);
       setDurationSec(0);
       toast.success("Voice note saved & tagged for Pattern Finder!");
+    } catch {
+      toast.error("Network error while saving diary note.");
     } finally {
       setSaving(false);
     }
   };
 
   const handleDelete = async (noteId: string) => {
-    const res = await fetch(
-      `/api/activities/${activityId}/journal?noteId=${encodeURIComponent(noteId)}`,
-      { method: "DELETE" }
-    );
-    if (!res.ok) {
-      toast.error("Could not delete note.");
-      return;
+    try {
+      const res = await fetch(
+        `/api/activities/${activityId}/journal?noteId=${encodeURIComponent(noteId)}`,
+        { method: "DELETE" }
+      );
+      if (!res.ok) {
+        toast.error("Could not delete note.");
+        return;
+      }
+      const data = await res.json();
+      onNotesChange(data.notes);
+    } catch {
+      toast.error("Network error while deleting note.");
     }
-    const data = await res.json();
-    onNotesChange(data.notes);
   };
 
   return (
@@ -201,7 +244,14 @@ export function VoiceDiaryCard({
             <Textarea
               rows={2}
               value={transcript}
-              onChange={(e) => setTranscript(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setTranscript(nextVal);
+                if (listening) {
+                  baseTextRef.current = nextVal.trim();
+                  finalizedTextRef.current = "";
+                }
+              }}
               placeholder='e.g. "Felt tired at km 2, knee felt fine, breeze was awesome."'
               maxLength={1000}
             />

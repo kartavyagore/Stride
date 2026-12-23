@@ -3,6 +3,10 @@ import { GoalsClient, type GoalRow } from "@/components/goals/goals-client";
 import { isSupabaseConfigured } from "@/lib/env";
 import { getAuthenticatedUser } from "@/lib/supabase/server";
 import { listUserActivities } from "@/services/activities";
+import { getUserProfile } from "@/services/profile";
+
+const KM_PER_MI = 1.609344;
+const M_PER_FT = 0.3048;
 
 export const metadata = {
   title: "Custom Goals",
@@ -23,7 +27,8 @@ export default async function GoalsPage() {
   const { user, supabase } = await getAuthenticatedUser();
   if (!user || !supabase) return null;
 
-  const [{ data: goals }, activities] = await Promise.all([
+  const [profile, { data: goals }, activities] = await Promise.all([
+    getUserProfile(user.id),
     supabase
       .from("user_goals")
       .select("*")
@@ -33,6 +38,7 @@ export default async function GoalsPage() {
     listUserActivities(user.id, { limit: 300 }),
   ]);
 
+  const preferredUnit = profile?.preferredUnit ?? "km";
   const now = new Date();
   const weekStart = startOfWeek(now, { weekStartsOn: 1 }).getTime();
   const monthStart = startOfMonth(now).getTime();
@@ -42,27 +48,36 @@ export default async function GoalsPage() {
     const startMs =
       g.period === "weekly" ? weekStart : g.period === "monthly" ? monthStart : yearStart;
     const matching = activities.filter((a) => {
-      if (a.status === "discarded") return false;
+      if (a.status !== "completed") return false;
       if (g.sport_type && a.sportType !== g.sport_type) return false;
       return Date.parse(a.startedAt) >= startMs;
     });
 
+    const goalUnit = typeof g.unit === "string" ? g.unit.toLowerCase() : preferredUnit;
     let currentValue = 0;
     if (g.goal_type === "distance") {
-      currentValue = matching.reduce((s, a) => s + a.distanceMeters / 1000, 0);
+      const km = matching.reduce((s, a) => s + a.distanceMeters / 1000, 0);
+      currentValue = goalUnit === "mi" ? km / KM_PER_MI : km;
     } else if (g.goal_type === "duration") {
       currentValue = matching.reduce((s, a) => s + a.movingTimeSec / 60, 0);
     } else if (g.goal_type === "elevation") {
-      currentValue = matching.reduce((s, a) => s + a.elevationGainM, 0);
+      const m = matching.reduce((s, a) => s + (a.elevationGainM ?? 0), 0);
+      currentValue = goalUnit === "ft" ? m / M_PER_FT : m;
     } else {
       currentValue = matching.length;
     }
 
+    const targetValue = Number(g.target_value);
+    const hasValidTarget = Number.isFinite(targetValue) && targetValue > 0;
+    const progressPct = hasValidTarget
+      ? Math.min(100, Math.max(0, Math.round((currentValue / targetValue) * 100)))
+      : 0;
+
     return {
       ...g,
       currentValue: Number(currentValue.toFixed(1)),
-      progressPct: Math.min(100, Math.round((currentValue / Number(g.target_value)) * 100)),
-      completed: currentValue >= Number(g.target_value),
+      progressPct,
+      completed: hasValidTarget && currentValue >= targetValue,
     } as GoalRow;
   });
 

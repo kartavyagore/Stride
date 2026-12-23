@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { haversineDistanceMeters } from "@/features/gps/engine";
+import { GPS_GAP_THRESHOLD_SEC, haversineDistanceMeters } from "@/features/gps/engine";
 import { getMapStyleUrl } from "@/lib/env";
 import type { GpsPoint, JournalPhotoPin, UnitSystem } from "@/types/domain";
 import {
@@ -57,12 +57,15 @@ function lerpBearing(fromDeg: number, toDeg: number, t: number): number {
   return (fromDeg + diff * t + 360) % 360;
 }
 
+const EMPTY_PHOTOS: JournalPhotoPin[] = [];
+
 function buildFlyoverFrames(points: GpsPoint[], fallbackCoords: Array<[number, number]>): FlyoverFrame[] {
   const accepted = points.filter((p) => !p.isFilteredOut).sort((a, b) => a.seq - b.seq);
   const source: Array<{
     lng: number;
     lat: number;
     ts: number;
+    seg: number;
     alt: number | null;
     spd: number | null;
     hr: number | null;
@@ -72,6 +75,7 @@ function buildFlyoverFrames(points: GpsPoint[], fallbackCoords: Array<[number, n
           lng: p.lng,
           lat: p.lat,
           ts: p.timestampMs,
+          seg: p.segmentIndex,
           alt: p.altitudeM,
           spd: p.speedMps,
           hr: p.heartRate,
@@ -80,6 +84,7 @@ function buildFlyoverFrames(points: GpsPoint[], fallbackCoords: Array<[number, n
           lng,
           lat,
           ts: i * 1000,
+          seg: 0,
           alt: null,
           spd: null,
           hr: null,
@@ -92,17 +97,33 @@ function buildFlyoverFrames(points: GpsPoint[], fallbackCoords: Array<[number, n
   const step = Math.max(1, Math.ceil(source.length / maxFrames));
   const sampled = source.filter((_, idx) => idx % step === 0 || idx === source.length - 1);
 
+  // Derive raw gap boundary timestamps from un-sampled points so downsampling never hides real gaps
+  const gapStarts = new Set<number>();
+  for (let i = 1; i < source.length; i++) {
+    const dtSec = (source[i].ts - source[i - 1].ts) / 1000;
+    if (source[i].seg !== source[i - 1].seg || dtSec > GPS_GAP_THRESHOLD_SEC) {
+      gapStarts.add(source[i].ts);
+    }
+  }
+
   const frames: FlyoverFrame[] = [];
   let cumDist = 0;
   let lastBearing = 0;
   const startTs = sampled[0].ts;
+  const maxSampledDtSec = Math.max(GPS_GAP_THRESHOLD_SEC, step * 5);
 
   for (let i = 0; i < sampled.length; i++) {
     const curr = sampled[i];
     const prev = i > 0 ? sampled[i - 1] : null;
-    const segDist = prev ? haversineDistanceMeters(prev.lat, prev.lng, curr.lat, curr.lng) : 0;
-    const segDt = prev ? Math.max(0.5, (curr.ts - prev.ts) / 1000) : 1;
-    if (prev) cumDist += segDist;
+    const rawDtSec = prev ? Math.max(0, (curr.ts - prev.ts) / 1000) : 0;
+    const isGap =
+      prev !== null &&
+      (curr.seg !== prev.seg || gapStarts.has(curr.ts) || rawDtSec > maxSampledDtSec);
+
+    const segDist =
+      prev && !isGap ? haversineDistanceMeters(prev.lat, prev.lng, curr.lat, curr.lng) : 0;
+    const segDt = prev ? Math.max(0.5, rawDtSec) : 1;
+    if (prev && !isGap) cumDist += segDist;
 
     const lookAhead = sampled[Math.min(sampled.length - 1, i + 2)];
     const rawBearing =
@@ -115,7 +136,7 @@ function buildFlyoverFrames(points: GpsPoint[], fallbackCoords: Array<[number, n
     const speedMps =
       curr.spd !== null && Number.isFinite(curr.spd) && curr.spd >= 0
         ? curr.spd
-        : prev && segDt > 0
+        : prev && !isGap && segDt > 0
           ? segDist / segDt
           : 0;
     const paceSecPerKm = speedMps > 0.25 ? 1000 / speedMps : null;
@@ -140,7 +161,7 @@ export function Flyover3DModal({
   title,
   points,
   fallbackCoords,
-  photos = [],
+  photos = EMPTY_PHOTOS,
   unit = "km",
   accentColor = "#EA580C",
   open,
@@ -169,166 +190,220 @@ export function Flyover3DModal({
   );
 
   const [mapReady, setMapReady] = React.useState(false);
+  const [mapError, setMapError] = React.useState<string | null>(null);
   const [playing, setPlaying] = React.useState(true);
   const [speedMult, setSpeedMult] = React.useState<1 | 2 | 4>(1);
   const [progressIdx, setProgressIdx] = React.useState(0);
   const [recordingVideo, setRecordingVideo] = React.useState(false);
 
   const progressFloatRef = React.useRef(0);
+  const lastRenderedIdxRef = React.useRef(0);
+  const cancelRecordingRef = React.useRef(false);
   const currentFrame = frames[Math.min(frames.length - 1, Math.max(0, progressIdx))] ?? null;
+
+  // Escape key & body scroll lock while modal is open
+  React.useEffect(() => {
+    if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        cancelRecordingRef.current = true;
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open, onClose]);
 
   // Initialize tilted 3D MapLibre scene
   React.useEffect(() => {
     if (!open || frames.length < 2) return;
     let disposed = false;
     let map: MapLibreMap | null = null;
+    let loadFallbackTimer: number | null = null;
 
     setMapReady(false);
+    setMapError(null);
     setProgressIdx(0);
     progressFloatRef.current = 0;
+    lastRenderedIdxRef.current = 0;
+    cancelRecordingRef.current = false;
     setPlaying(true);
 
     async function init() {
       if (!containerRef.current) return;
-      const maplibregl = (await import("maplibre-gl")).default;
-      if (disposed || !containerRef.current) return;
+      try {
+        const maplibregl = (await import("maplibre-gl")).default;
+        if (disposed || !containerRef.current) return;
 
-      map = new maplibregl.Map({
-        container: containerRef.current,
-        style: getMapStyleUrl(),
-        center: [frames[0].lng, frames[0].lat],
-        zoom: 16.2,
-        pitch: 64,
-        bearing: frames[0].bearingDeg,
-        attributionControl: { compact: true },
-        canvasContextAttributes: { preserveDrawingBuffer: true },
-      });
+        map = new maplibregl.Map({
+          container: containerRef.current,
+          style: getMapStyleUrl(),
+          center: [frames[0].lng, frames[0].lat],
+          zoom: 16.2,
+          pitch: 64,
+          bearing: frames[0].bearingDeg,
+          attributionControl: { compact: true },
+          canvasContextAttributes: { preserveDrawingBuffer: true },
+        });
 
-      map.on("load", () => {
-        if (disposed || !map) return;
-
-        // Add subtle 3D building extrusions whenever the vector style includes a building layer
-        try {
-          const style = map.getStyle();
-          const hasBuildingSource = Object.entries(style.sources || {}).find(
-            ([, src]) => src.type === "vector"
-          );
-          if (hasBuildingSource && !map.getLayer("stride-3d-buildings")) {
-            const sourceId = hasBuildingSource[0];
-            map.addLayer({
-              id: "stride-3d-buildings",
-              source: sourceId,
-              "source-layer": "building",
-              type: "fill-extrusion",
-              minzoom: 14,
-              paint: {
-                "fill-extrusion-color": "#1E293B",
-                "fill-extrusion-height": ["coalesce", ["get", "render_height"], ["get", "height"], 10],
-                "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], 0],
-                "fill-extrusion-opacity": 0.65,
-              },
-            });
+        loadFallbackTimer = window.setTimeout(() => {
+          if (!disposed && !mapRef.current) {
+            setMapError("Map tiles took too long to load (offline or blocked).");
           }
-        } catch {
-          // Safe ignore if style doesn't expose vector building source-layer
-        }
+        }, 12_000);
 
-        const allCoords = frames.map((f) => [f.lng, f.lat] as [number, number]);
-
-        map.addSource("flyover-base", {
-          type: "geojson",
-          data: {
-            type: "FeatureCollection",
-            features: [
-              {
-                type: "Feature",
-                properties: {},
-                geometry: { type: "LineString", coordinates: allCoords },
-              },
-            ],
-          },
+        map.on("error", (e) => {
+          if (!disposed && !mapRef.current && e?.error) {
+            setMapError("Unable to load 3D map style. Check your connection and try again.");
+          }
         });
 
-        map.addLayer({
-          id: "flyover-base-line",
-          type: "line",
-          source: "flyover-base",
-          layout: { "line-join": "round", "line-cap": "round" },
-          paint: {
-            "line-color": "#475569",
-            "line-width": 4,
-            "line-opacity": 0.55,
-          },
-        });
+        map.on("load", () => {
+          if (loadFallbackTimer !== null) {
+            window.clearTimeout(loadFallbackTimer);
+            loadFallbackTimer = null;
+          }
+          if (disposed || !map) return;
 
-        map.addSource("flyover-trail", {
-          type: "geojson",
-          data: { type: "FeatureCollection", features: [] },
-        });
+          // Add subtle 3D building extrusions whenever the vector style includes a building layer
+          try {
+            const style = map.getStyle();
+            const hasBuildingSource = Object.entries(style.sources || {}).find(
+              ([, src]) => src.type === "vector"
+            );
+            if (hasBuildingSource && !map.getLayer("stride-3d-buildings")) {
+              const sourceId = hasBuildingSource[0];
+              map.addLayer({
+                id: "stride-3d-buildings",
+                source: sourceId,
+                "source-layer": "building",
+                type: "fill-extrusion",
+                minzoom: 14,
+                paint: {
+                  "fill-extrusion-color": "#1E293B",
+                  "fill-extrusion-height": ["coalesce", ["get", "render_height"], ["get", "height"], 10],
+                  "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], 0],
+                  "fill-extrusion-opacity": 0.65,
+                },
+              });
+            }
+          } catch {
+            // Safe ignore if style doesn't expose vector building source-layer
+          }
 
-        map.addLayer({
-          id: "flyover-trail-glow",
-          type: "line",
-          source: "flyover-trail",
-          layout: { "line-join": "round", "line-cap": "round" },
-          paint: {
-            "line-color": accentColor,
-            "line-width": 16,
-            "line-opacity": 0.3,
-          },
-        });
+          const allCoords = frames.map((f) => [f.lng, f.lat] as [number, number]);
 
-        map.addLayer({
-          id: "flyover-trail-core",
-          type: "line",
-          source: "flyover-trail",
-          layout: { "line-join": "round", "line-cap": "round" },
-          paint: {
-            "line-color": accentColor,
-            "line-width": 6,
-            "line-opacity": 1,
-          },
-        });
+          map.addSource("flyover-base", {
+            type: "geojson",
+            data: {
+              type: "FeatureCollection",
+              features: [
+                {
+                  type: "Feature",
+                  properties: {},
+                  geometry: { type: "LineString", coordinates: allCoords },
+                },
+              ],
+            },
+          });
 
-        // Glowing runner/drone marker
-        const el = document.createElement("div");
-        el.className =
-          "h-5 w-5 rounded-full bg-white border-[3px] border-primary shadow-[0_0_24px_8px_rgba(234,88,12,0.55)]";
-        markerRef.current = new maplibregl.Marker({ element: el })
-          .setLngLat([frames[0].lng, frames[0].lat])
-          .addTo(map);
+          map.addLayer({
+            id: "flyover-base-line",
+            type: "line",
+            source: "flyover-base",
+            layout: { "line-join": "round", "line-cap": "round" },
+            paint: {
+              "line-color": "#475569",
+              "line-width": 4,
+              "line-opacity": 0.55,
+            },
+          });
 
-        // Add pinned photo markers along the 3D flyover
-        photoMarkersRef.current = [];
-        for (const pin of photos) {
-          if (pin.lat === null || pin.lng === null) continue;
-          const pEl = document.createElement("div");
-          pEl.className =
-            "h-9 w-9 overflow-hidden rounded-full border-2 border-white shadow-lg ring-2 ring-primary/60";
-          const img = document.createElement("img");
-          img.src = pin.url;
-          img.alt = pin.caption || "Journal photo";
-          img.className = "h-full w-full object-cover";
-          pEl.appendChild(img);
-          const m = new maplibregl.Marker({ element: pEl })
-            .setLngLat([pin.lng, pin.lat])
+          map.addSource("flyover-trail", {
+            type: "geojson",
+            data: { type: "FeatureCollection", features: [] },
+          });
+
+          map.addLayer({
+            id: "flyover-trail-glow",
+            type: "line",
+            source: "flyover-trail",
+            layout: { "line-join": "round", "line-cap": "round" },
+            paint: {
+              "line-color": accentColor,
+              "line-width": 16,
+              "line-opacity": 0.3,
+            },
+          });
+
+          map.addLayer({
+            id: "flyover-trail-core",
+            type: "line",
+            source: "flyover-trail",
+            layout: { "line-join": "round", "line-cap": "round" },
+            paint: {
+              "line-color": accentColor,
+              "line-width": 6,
+              "line-opacity": 1,
+            },
+          });
+
+          // Glowing runner/drone marker
+          const el = document.createElement("div");
+          el.className =
+            "h-5 w-5 rounded-full bg-white border-[3px] border-primary shadow-[0_0_24px_8px_rgba(234,88,12,0.55)]";
+          markerRef.current = new maplibregl.Marker({ element: el })
+            .setLngLat([frames[0].lng, frames[0].lat])
             .addTo(map);
-          photoMarkersRef.current.push(m);
-        }
 
-        mapRef.current = map;
-        setMapReady(true);
-      });
+          // Add pinned photo markers along the 3D flyover
+          photoMarkersRef.current = [];
+          for (const pin of photos) {
+            if (pin.lat === null || pin.lng === null) continue;
+            const pEl = document.createElement("div");
+            pEl.className =
+              "h-9 w-9 overflow-hidden rounded-full border-2 border-white shadow-lg ring-2 ring-primary/60";
+            const img = document.createElement("img");
+            img.src = pin.url;
+            img.alt = pin.caption || "Journal photo";
+            img.className = "h-full w-full object-cover";
+            pEl.appendChild(img);
+            const m = new maplibregl.Marker({ element: pEl })
+              .setLngLat([pin.lng, pin.lat])
+              .addTo(map);
+            photoMarkersRef.current.push(m);
+          }
+
+          mapRef.current = map;
+          setMapReady(true);
+        });
+      } catch (err) {
+        if (!disposed) {
+          setMapError(err instanceof Error ? err.message : "3D map renderer unavailable.");
+        }
+      }
     }
 
     void init();
 
     return () => {
       disposed = true;
+      cancelRecordingRef.current = true;
+      if (loadFallbackTimer !== null) window.clearTimeout(loadFallbackTimer);
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       if (recorderRef.current && recorderRef.current.state !== "inactive") {
-        recorderRef.current.stop();
+        try {
+          recorderRef.current.stop();
+        } catch {
+          // ignore
+        }
       }
+      recorderRef.current = null;
       photoMarkersRef.current.forEach((m) => m.remove());
       photoMarkersRef.current = [];
       markerRef.current?.remove();
@@ -377,6 +452,21 @@ export function Flyover3DModal({
     [frames]
   );
 
+  // Pause/resume active MediaRecorder in sync with playback so paused frames aren't recorded
+  React.useEffect(() => {
+    const rec = recorderRef.current;
+    if (!rec) return;
+    try {
+      if (!playing && rec.state === "recording") {
+        rec.pause();
+      } else if (playing && rec.state === "paused") {
+        rec.resume();
+      }
+    } catch {
+      // ignore on browsers without pause/resume support
+    }
+  }, [playing]);
+
   React.useEffect(() => {
     if (!open || !mapReady || !playing || frames.length < 2) return;
     lastTickRef.current = performance.now();
@@ -389,10 +479,11 @@ export function Flyover3DModal({
       const next = progressFloatRef.current + dtSec * framesPerSec;
       if (next >= frames.length - 1) {
         progressFloatRef.current = frames.length - 1;
+        lastRenderedIdxRef.current = frames.length - 1;
         setProgressIdx(frames.length - 1);
         applyFrame(frames.length - 1);
         setPlaying(false);
-        if (recorderRef.current && recorderRef.current.state === "recording") {
+        if (recorderRef.current && recorderRef.current.state !== "inactive") {
           recorderRef.current.stop();
         }
         return;
@@ -400,8 +491,11 @@ export function Flyover3DModal({
 
       progressFloatRef.current = next;
       const idx = Math.floor(next);
-      setProgressIdx(idx);
-      applyFrame(idx);
+      if (idx !== lastRenderedIdxRef.current) {
+        lastRenderedIdxRef.current = idx;
+        setProgressIdx(idx);
+        applyFrame(idx);
+      }
       rafRef.current = requestAnimationFrame(step);
     };
 
@@ -413,6 +507,7 @@ export function Flyover3DModal({
 
   const handleRestart = () => {
     progressFloatRef.current = 0;
+    lastRenderedIdxRef.current = 0;
     setProgressIdx(0);
     applyFrame(0);
     setPlaying(true);
@@ -421,6 +516,7 @@ export function Flyover3DModal({
   const handleScrub = (val: number) => {
     setPlaying(false);
     progressFloatRef.current = val;
+    lastRenderedIdxRef.current = val;
     setProgressIdx(val);
     applyFrame(val);
   };
@@ -434,47 +530,69 @@ export function Flyover3DModal({
       return;
     }
 
-    if (recordingVideo && recorderRef.current?.state === "recording") {
+    if (recordingVideo && recorderRef.current && recorderRef.current.state !== "inactive") {
+      cancelRecordingRef.current = false;
       recorderRef.current.stop();
       return;
     }
 
     try {
       const stream = canvas.captureStream(30);
-      const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
-        ? "video/webm;codecs=vp9"
-        : "video/webm";
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const candidates = [
+        "video/webm;codecs=vp9",
+        "video/webm;codecs=vp8",
+        "video/webm",
+        "video/mp4",
+      ];
+      const supportedMime = candidates.find(
+        (m) => typeof MediaRecorder.isTypeSupported === "function" && MediaRecorder.isTypeSupported(m)
+      );
+      const options = supportedMime ? { mimeType: supportedMime } : undefined;
+      const recorder = new MediaRecorder(stream, options);
+      const resolvedType = recorder.mimeType || supportedMime || "video/webm";
+      const fileExt = resolvedType.includes("mp4") ? "mp4" : "webm";
       const chunks: BlobPart[] = [];
+      cancelRecordingRef.current = false;
 
       recorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) chunks.push(e.data);
       };
+      recorder.onerror = () => {
+        setRecordingVideo(false);
+        recorderRef.current = null;
+        toast.error("Video recording encountered an error and stopped.");
+      };
       recorder.onstop = () => {
         setRecordingVideo(false);
-        if (chunks.length === 0) return;
-        const blob = new Blob(chunks, { type: "video/webm" });
+        recorderRef.current = null;
+        // Skip downloading partial video if modal closed/reset mid-recording
+        if (cancelRecordingRef.current || chunks.length === 0) return;
+        const blob = new Blob(chunks, { type: resolvedType });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = `stride-ai-3d-flyover.webm`;
+        a.download = `stride-ai-3d-flyover.${fileExt}`;
         a.click();
         window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-        toast.success("3D Flyover video saved (.webm)!");
+        toast.success(`3D Flyover video saved (.${fileExt})!`);
       };
 
       recorderRef.current = recorder;
       progressFloatRef.current = 0;
+      lastRenderedIdxRef.current = 0;
       setProgressIdx(0);
       applyFrame(0);
       setSpeedMult(2);
       setPlaying(true);
       setRecordingVideo(true);
       recorder.start();
-      toast.info("Recording 3D drone flyover… it will auto-save at the end.");
+      toast.info(
+        `Recording 3D map trail (.${fileExt}) — overlay HUD & photo pins aren't captured by canvas export.`
+      );
     } catch {
       setRecordingVideo(false);
-      toast.error("Could not start WebM recording on this device.");
+      recorderRef.current = null;
+      toast.error("Could not start video recording on this device.");
     }
   };
 
@@ -507,14 +625,40 @@ export function Flyover3DModal({
             <Video className="h-3.5 w-3.5" />
             {recordingVideo ? "Stop & Save" : "Save Video"}
           </Button>
-          <Button size="icon" variant="secondary" onClick={onClose} aria-label="Close 3D flyover">
+          <Button
+            size="icon"
+            variant="secondary"
+            onClick={() => {
+              cancelRecordingRef.current = true;
+              onClose();
+            }}
+            aria-label="Close 3D flyover"
+          >
             <X className="h-5 w-5" />
           </Button>
         </div>
       </div>
 
       {/* 3D MapLibre Canvas */}
-      <div ref={containerRef} className="h-full w-full" />
+      {frames.length < 2 ? (
+        <div className="flex h-full w-full items-center justify-center p-6 text-center text-sm text-slate-300">
+          <div>
+            <p className="font-semibold text-white">Not enough GPS points for a 3D flyover</p>
+            <p className="mt-1 text-xs text-slate-400">
+              Record at least two valid coordinates to preview the animated route replay.
+            </p>
+          </div>
+        </div>
+      ) : mapError ? (
+        <div className="flex h-full w-full items-center justify-center p-6 text-center text-sm text-slate-300">
+          <div>
+            <p className="font-semibold text-white">3D Flyover unavailable</p>
+            <p className="mt-1 text-xs text-slate-400">{mapError}</p>
+          </div>
+        </div>
+      ) : (
+        <div ref={containerRef} className="h-full w-full" />
+      )}
 
       {/* Bottom Live Telemetry HUD + Controls */}
       <div className="pb-safe absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-4 pb-5 pt-10">

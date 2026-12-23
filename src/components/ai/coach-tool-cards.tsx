@@ -23,7 +23,8 @@ import {
   YAxis,
 } from "recharts";
 import { Badge } from "@/components/ui/badge";
-import { formatDuration, formatPace } from "@/utils/format";
+import type { UnitSystem } from "@/types/domain";
+import { formatDistance, formatDuration, formatPace } from "@/utils/format";
 
 /**
  * Lightweight, safe React markdown renderer (no dangerouslySetInnerHTML!)
@@ -124,11 +125,14 @@ export function CoachToolCard({
   toolName,
   output,
   state,
+  unit = "km",
 }: {
   toolName: string;
   output: unknown;
   state?: string;
+  unit?: UnitSystem;
 }) {
+  const scaleFactor = unit === "mi" ? 1 / 1.609344 : 1;
   if (!output || typeof output !== "object") {
     return (
       <div className="inline-flex items-center gap-1.5 rounded-lg border border-info/30 bg-info/10 px-2.5 py-1 text-[11px] text-sky-300">
@@ -153,7 +157,7 @@ export function CoachToolCard({
     }>;
     const chartData = rawSeries.map((s) => ({
       label: s.label,
-      km: Number((Number(s.totalDistanceMeters ?? 0) / 1000).toFixed(2)),
+      distance: Number(((Number(s.totalDistanceMeters ?? 0) / 1000) * scaleFactor).toFixed(2)),
       sessions: Number(s.activityCount ?? 0),
     }));
     const consistency = data.consistency as { currentWeekStreak?: number; activeDaysLast28?: number } | undefined;
@@ -165,10 +169,10 @@ export function CoachToolCard({
             <span className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-primary">
               <Activity className="h-3.5 w-3.5" />
               {toolName === "getWeeklyStatistics"
-                ? "Weekly Volume (km)"
+                ? `Weekly Volume (${unit})`
                 : toolName === "getMonthlyStatistics"
-                  ? "Monthly Volume (km)"
-                  : "Fitness Trend (km)"}
+                  ? `Monthly Volume (${unit})`
+                  : `Fitness Trend (${unit})`}
             </span>
             {consistency && (
               <Badge variant="accent" className="text-[10px]">
@@ -191,7 +195,7 @@ export function CoachToolCard({
                     fontSize: "11px",
                   }}
                 />
-                <Bar dataKey="km" name="Distance (km)" fill="#EA580C" radius={[5, 5, 0, 0]} />
+                <Bar dataKey="distance" name={`Distance (${unit})`} fill="#EA580C" radius={[5, 5, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -230,19 +234,19 @@ export function CoachToolCard({
         </div>
         {band && (
           <div className="flex flex-wrap gap-3 text-[11px] text-muted-foreground">
-            {band.steps && (
+            {band.steps != null && Number(band.steps) > 0 && (
               <span className="flex items-center gap-1">
                 <Footprints className="h-3 w-3 text-accent" />
                 {Number(band.steps).toLocaleString()} steps
               </span>
             )}
-            {band.avg_heart_rate && (
+            {band.avg_heart_rate != null && Number(band.avg_heart_rate) > 0 && (
               <span className="flex items-center gap-1">
                 <HeartPulse className="h-3 w-3 text-primary" />
                 Avg {band.avg_heart_rate} bpm
               </span>
             )}
-            {(band.deep_sleep_min || band.light_sleep_min) && (
+            {Number(band.deep_sleep_min ?? 0) + Number(band.light_sleep_min ?? 0) > 0 && (
               <span className="flex items-center gap-1">
                 <Moon className="h-3 w-3 text-info" />
                 {(((Number(band.deep_sleep_min ?? 0) + Number(band.light_sleep_min ?? 0)) / 60)).toFixed(1)}h sleep
@@ -282,7 +286,7 @@ export function CoachToolCard({
               <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
                 <div
                   className={`h-full rounded-full ${g.progressPct >= 100 ? "bg-accent" : "bg-primary"}`}
-                  style={{ width: `${g.progressPct}%` }}
+                  style={{ width: `${Math.min(100, Math.max(0, Number.isFinite(g.progressPct) ? g.progressPct : 0))}%` }}
                 />
               </div>
             </div>
@@ -319,9 +323,11 @@ export function CoachToolCard({
                 <p className="text-[10px] uppercase text-muted-foreground">{a.sportType}</p>
               </div>
               <div className="flex items-center gap-2 tabular-nums">
-                <span className="font-bold text-white">{a.distanceKm} km</span>
+                <span className="font-bold text-white">
+                  {formatDistance(Number(a.distanceKm) * 1000, unit)}
+                </span>
                 <span className="text-muted-foreground">{formatDuration(a.movingTimeSec)}</span>
-                <span className="text-accent">{formatPace(a.avgPaceSecPerKm, "km")}</span>
+                <span className="text-accent">{formatPace(a.avgPaceSecPerKm, unit)}</span>
                 <ArrowRight className="h-3 w-3 text-muted-foreground" />
               </div>
             </Link>
@@ -355,10 +361,10 @@ export function CoachToolCard({
                 </p>
                 <p className="metric-value text-lg font-bold text-white">
                   {pr.unit === "m"
-                    ? `${(pr.valueNumeric / 1000).toFixed(2)} km`
+                    ? formatDistance(pr.valueNumeric, unit)
                     : pr.unit === "s"
                       ? formatDuration(pr.valueNumeric)
-                      : `${formatPace(pr.valueNumeric, "km")}/km`}
+                      : `${formatPace(pr.valueNumeric, unit)}/${unit}`}
                 </p>
               </div>
             ))}

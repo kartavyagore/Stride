@@ -78,12 +78,14 @@ export async function snapWaypointsWithOsrm(
     return buildStraightLineRoute(waypoints, sportType);
   }
 
-  const profile = sportType === "cycling" ? "cycling" : "foot";
+  const profile = sportType === "cycling" ? "bike" : "foot";
   const coordsParam = waypoints.map((w) => `${w.lng.toFixed(6)},${w.lat.toFixed(6)}`).join(";");
   const url = `https://router.project-osrm.org/route/v1/${profile}/${coordsParam}?overview=full&geometries=geojson&steps=true`;
 
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 7000);
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
+    const res = await fetch(url, { signal: controller.signal });
     if (!res.ok) return buildStraightLineRoute(waypoints, sportType);
 
     const json = (await res.json()) as {
@@ -134,7 +136,13 @@ export async function snapWaypointsWithOsrm(
       sampled.push([coords[i][1], coords[i][0]]);
     }
     const last = coords[coords.length - 1];
-    sampled.push([last[1], last[0]]);
+    if (
+      sampled.length === 0 ||
+      sampled[sampled.length - 1][0] !== last[1] ||
+      sampled[sampled.length - 1][1] !== last[0]
+    ) {
+      sampled.push([last[1], last[0]]);
+    }
 
     return {
       distanceMeters: Number(route.distance.toFixed(1)),
@@ -146,6 +154,8 @@ export async function snapWaypointsWithOsrm(
     };
   } catch {
     return buildStraightLineRoute(waypoints, sportType);
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -180,8 +190,9 @@ export function generateRouteWaypoints(params: {
     ];
   }
 
-  // Loop: 4-corner polygon scaled so road-snapped perimeter roughly matches targetDistanceKm
-  const radiusKm = Math.max(0.2, (targetDistanceKm / (2 * Math.PI)) * 0.85);
+  // Loop: 4-corner polygon with straight-line unit perimeter ~4.6254*r;
+  // ~1.18 road-winding factor gives road perimeter ~5.46*r.
+  const radiusKm = Math.max(0.2, targetDistanceKm / 5.46);
   return [
     { lat: startLat, lng: startLng, label: "Start" },
     offset(radiusKm * 1.15, baseBearing),
@@ -192,13 +203,46 @@ export function generateRouteWaypoints(params: {
 }
 
 /**
- * Computes minimum distance (meters) from a live GPS point to a guided route polyline
- * plus approximate remaining distance along the route.
+ * Shortest distance (meters) from point P to segment AB in a local tangent-plane projection.
+ */
+function pointToSegmentDistanceMeters(
+  pLat: number,
+  pLng: number,
+  aLng: number,
+  aLat: number,
+  bLng: number,
+  bLat: number
+): { distanceMeters: number; t: number } {
+  const cosLat = Math.max(0.01, Math.cos((pLat * Math.PI) / 180));
+  const mPerDegLat = 111_194.9266;
+  const mPerDegLng = mPerDegLat * cosLat;
+
+  const ax = (aLng - pLng) * mPerDegLng;
+  const ay = (aLat - pLat) * mPerDegLat;
+  const bx = (bLng - pLng) * mPerDegLng;
+  const by = (bLat - pLat) * mPerDegLat;
+
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) {
+    return { distanceMeters: Math.hypot(ax, ay), t: 0 };
+  }
+  const t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / lenSq));
+  return { distanceMeters: Math.hypot(ax + t * dx, ay + t * dy), t };
+}
+
+/**
+ * Computes minimum point-to-segment distance (meters) from a live GPS point to a guided
+ * route polyline plus remaining distance along the route. Accepts an optional `previousIndex`
+ * hint to search a forward progress window first so loops & out-and-backs do not jump
+ * prematurely to the finish.
  */
 export function computeRouteGuidance(
   currentLat: number,
   currentLng: number,
-  geometry: Array<[number, number]> // [lng, lat]
+  geometry: Array<[number, number]>, // [lng, lat]
+  options?: { previousIndex?: number }
 ): {
   distanceOffRouteMeters: number;
   remainingDistanceMeters: number;
@@ -214,18 +258,57 @@ export function computeRouteGuidance(
     };
   }
 
-  let bestIdx = 0;
-  let bestDist = Infinity;
-  for (let i = 0; i < geometry.length; i++) {
-    const d = haversineDistanceMeters(currentLat, currentLng, geometry[i][1], geometry[i][0]);
-    if (d < bestDist) {
-      bestDist = d;
-      bestIdx = i;
+  const searchRange = (startSeg: number, endSeg: number) => {
+    let bestSegIdx = startSeg;
+    let bestDist = Infinity;
+    let bestT = 0;
+    for (let i = startSeg; i <= endSeg; i++) {
+      const { distanceMeters, t } = pointToSegmentDistanceMeters(
+        currentLat,
+        currentLng,
+        geometry[i][0],
+        geometry[i][1],
+        geometry[i + 1][0],
+        geometry[i + 1][1]
+      );
+      if (distanceMeters < bestDist) {
+        bestDist = distanceMeters;
+        bestSegIdx = i;
+        bestT = t;
+      }
     }
+    return { bestSegIdx, bestDist, bestT };
+  };
+
+  const maxSeg = geometry.length - 2;
+  let match: { bestSegIdx: number; bestDist: number; bestT: number };
+
+  if (
+    options?.previousIndex !== undefined &&
+    options.previousIndex >= 0 &&
+    options.previousIndex <= maxSeg
+  ) {
+    // Prefer a local forward window around previous progress so loops stay anchored
+    const winStart = Math.max(0, options.previousIndex - 3);
+    const winEnd = Math.min(maxSeg, options.previousIndex + 30);
+    const local = searchRange(winStart, winEnd);
+    if (local.bestDist <= 90) {
+      match = local;
+    } else {
+      match = searchRange(0, maxSeg);
+    }
+  } else {
+    match = searchRange(0, maxSeg);
   }
 
-  let remaining = 0;
-  for (let i = bestIdx; i < geometry.length - 1; i++) {
+  const segLen = haversineDistanceMeters(
+    geometry[match.bestSegIdx][1],
+    geometry[match.bestSegIdx][0],
+    geometry[match.bestSegIdx + 1][1],
+    geometry[match.bestSegIdx + 1][0]
+  );
+  let remaining = segLen * (1 - match.bestT);
+  for (let i = match.bestSegIdx + 1; i < geometry.length - 1; i++) {
     remaining += haversineDistanceMeters(
       geometry[i][1],
       geometry[i][0],
@@ -235,9 +318,9 @@ export function computeRouteGuidance(
   }
 
   return {
-    distanceOffRouteMeters: Math.round(bestDist),
+    distanceOffRouteMeters: Math.round(match.bestDist),
     remainingDistanceMeters: Math.round(remaining),
-    nearestIndex: bestIdx,
-    isOffRoute: bestDist > 45,
+    nearestIndex: match.bestSegIdx,
+    isOffRoute: match.bestDist > 45,
   };
 }

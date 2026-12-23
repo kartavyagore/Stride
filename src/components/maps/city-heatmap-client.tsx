@@ -25,6 +25,7 @@ export function CityHeatmapClient({
   const mapRef = React.useRef<MapLibreMap | null>(null);
   const libRef = React.useRef<typeof import("maplibre-gl") | null>(null);
   const [mapReady, setMapReady] = React.useState(false);
+  const [mapError, setMapError] = React.useState<string | null>(null);
 
   const filtered = React.useMemo(
     () =>
@@ -71,76 +72,110 @@ export function CityHeatmapClient({
 
     async function init() {
       if (!containerRef.current) return;
-      const maplibregl = await import("maplibre-gl");
-      libRef.current = maplibregl;
-      if (disposed || !containerRef.current) return;
+      try {
+        const maplibregl = (await import("maplibre-gl")).default;
+        libRef.current = maplibregl;
+        if (disposed || !containerRef.current) return;
 
-      map = new maplibregl.Map({
-        container: containerRef.current,
-        style: getMapStyleUrl(),
-        center: [73.8567, 18.5204],
-        zoom: 12,
-        attributionControl: { compact: true },
-      });
-
-      map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
-
-      map.on("load", () => {
-        if (disposed || !map) return;
-
-        map.addSource("stride-heatmap-lines", {
-          type: "geojson",
-          data: { type: "FeatureCollection", features: [] },
+        map = new maplibregl.Map({
+          container: containerRef.current,
+          style: getMapStyleUrl(),
+          center: [73.8567, 18.5204],
+          zoom: 12,
+          attributionControl: { compact: true },
         });
 
-        // Wide additive-feel outer thermal glow layer
-        map.addLayer({
-          id: "stride-heat-glow",
-          type: "line",
-          source: "stride-heatmap-lines",
-          layout: { "line-join": "round", "line-cap": "round" },
-          paint: {
-            "line-color": ["get", "color"],
-            "line-width": 12,
-            "line-blur": 8,
-            "line-opacity": 0.25,
-          },
+        map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
+
+        map.on("load", () => {
+          if (disposed || !map) return;
+
+          map.addSource("stride-heatmap-lines", {
+            type: "geojson",
+            data: { type: "FeatureCollection", features: [] },
+          });
+
+          // Wide additive-feel outer thermal glow layer
+          map.addLayer({
+            id: "stride-heat-glow",
+            type: "line",
+            source: "stride-heatmap-lines",
+            layout: { "line-join": "round", "line-cap": "round" },
+            paint: {
+              "line-color": ["get", "color"],
+              "line-width": 12,
+              "line-blur": 8,
+              "line-opacity": 0.25,
+            },
+          });
+
+          // Crisp glowing core line
+          map.addLayer({
+            id: "stride-heat-core",
+            type: "line",
+            source: "stride-heatmap-lines",
+            layout: { "line-join": "round", "line-cap": "round" },
+            paint: {
+              "line-color": ["get", "color"],
+              "line-width": 3,
+              "line-opacity": 0.8,
+            },
+          });
+
+          map.on("click", "stride-heat-core", (e) => {
+            const props = e.features?.[0]?.properties;
+            if (!props || !map) return;
+
+            // Build popup with safe DOM nodes (never raw HTML interpolation) to prevent stored XSS
+            const container = document.createElement("div");
+            container.style.fontSize = "12px";
+
+            const titleEl = document.createElement("strong");
+            titleEl.textContent = String(props.title ?? "Activity");
+            container.appendChild(titleEl);
+            container.appendChild(document.createElement("br"));
+
+            const metaEl = document.createElement("span");
+            metaEl.style.color = "#94A3B8";
+            metaEl.textContent = `${String(props.distance ?? "")} · ${String(props.duration ?? "")}`;
+            container.appendChild(metaEl);
+
+            if (props.id) {
+              container.appendChild(document.createElement("br"));
+              const linkEl = document.createElement("a");
+              linkEl.href = `/activities/${encodeURIComponent(String(props.id))}`;
+              linkEl.style.color = "#F97316";
+              linkEl.style.fontWeight = "600";
+              linkEl.style.textDecoration = "underline";
+              linkEl.textContent = "Open Activity →";
+              container.appendChild(linkEl);
+            }
+
+            new maplibregl.Popup()
+              .setLngLat(e.lngLat)
+              .setDOMContent(container)
+              .addTo(map);
+          });
+
+          map.on("mouseenter", "stride-heat-core", () => {
+            if (map) map.getCanvas().style.cursor = "pointer";
+          });
+          map.on("mouseleave", "stride-heat-core", () => {
+            if (map) map.getCanvas().style.cursor = "";
+          });
+
+          mapRef.current = map;
+          setMapReady(true);
         });
 
-        // Crisp glowing core line
-        map.addLayer({
-          id: "stride-heat-core",
-          type: "line",
-          source: "stride-heatmap-lines",
-          layout: { "line-join": "round", "line-cap": "round" },
-          paint: {
-            "line-color": ["get", "color"],
-            "line-width": 3,
-            "line-opacity": 0.8,
-          },
+        map.on("error", () => {
+          // Keep gracefully rendered if tile server is unreachable offline
         });
-
-        map.on("click", "stride-heat-core", (e) => {
-          const props = e.features?.[0]?.properties;
-          if (!props || !map) return;
-          new maplibregl.Popup()
-            .setLngLat(e.lngLat)
-            .setHTML(
-              `<div style="font-size:12px;"><strong>${props.title}</strong><br/><span style="color:#94A3B8;">${props.distance} · ${props.duration}</span><br/><a href="/activities/${props.id}" style="color:#F97316;font-weight:600;text-decoration:underline;">Open Activity →</a></div>`
-            )
-            .addTo(map);
-        });
-
-        map.on("mouseenter", "stride-heat-core", () => {
-          if (map) map.getCanvas().style.cursor = "pointer";
-        });
-        map.on("mouseleave", "stride-heat-core", () => {
-          if (map) map.getCanvas().style.cursor = "";
-        });
-
-        mapRef.current = map;
-        setMapReady(true);
-      });
+      } catch (err) {
+        if (!disposed) {
+          setMapError(err instanceof Error ? err.message : "Map renderer unavailable.");
+        }
+      }
     }
 
     void init();
@@ -228,12 +263,21 @@ export function CityHeatmapClient({
 
       {/* Full-Width Glowing City Heatmap */}
       <Card className="overflow-hidden border-border-strong">
-        <div
-          ref={containerRef}
-          className="h-[460px] w-full bg-surface sm:h-[560px]"
-          role="region"
-          aria-label="Personal all-routes city heatmap"
-        />
+        {mapError ? (
+          <div className="flex h-[460px] w-full items-center justify-center bg-surface p-6 text-center text-sm text-muted-foreground sm:h-[560px]">
+            <div>
+              <p className="font-semibold text-white">Heatmap renderer unavailable</p>
+              <p className="mt-1 text-xs">{mapError}</p>
+            </div>
+          </div>
+        ) : (
+          <div
+            ref={containerRef}
+            className="h-[460px] w-full bg-surface sm:h-[560px]"
+            role="region"
+            aria-label="Personal all-routes city heatmap"
+          />
+        )}
       </Card>
 
       {filtered.length === 0 && (

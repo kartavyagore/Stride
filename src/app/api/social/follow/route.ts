@@ -23,29 +23,32 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "You cannot follow yourself." }, { status: 400 });
   }
 
-  const { data: existing } = await supabase
+  // Atomic delete-first toggle: if a row was deleted we unfollowed; otherwise insert
+  const { data: deleted, error: delErr } = await supabase
     .from("follows")
-    .select("following_id")
+    .delete()
     .eq("follower_id", user.id)
     .eq("following_id", targetId)
+    .select("following_id")
     .maybeSingle();
 
-  if (existing) {
-    await supabase
-      .from("follows")
-      .delete()
-      .eq("follower_id", user.id)
-      .eq("following_id", targetId);
+  if (delErr) {
+    return NextResponse.json({ error: delErr.message }, { status: 500 });
+  }
+  if (deleted) {
     return NextResponse.json({ following: false });
   }
 
-  const { error } = await supabase.from("follows").insert({
+  const { error: insErr } = await supabase.from("follows").insert({
     follower_id: user.id,
     following_id: targetId,
   });
 
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 400 });
+  if (insErr) {
+    if (insErr.code === "23505") {
+      return NextResponse.json({ following: true });
+    }
+    return NextResponse.json({ error: insErr.message }, { status: 400 });
   }
 
   return NextResponse.json({ following: true });

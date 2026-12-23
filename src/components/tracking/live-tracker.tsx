@@ -43,7 +43,7 @@ import {
   getRecoverableSessions,
   saveLocalSession,
 } from "@/features/gps/db";
-import { evaluateGpsPoint } from "@/features/gps/engine";
+import { evaluateGpsPoint, haversineDistanceMeters } from "@/features/gps/engine";
 import { GpsKalmanFilter } from "@/features/gps/kalman";
 import {
   finalizeRemoteActivity,
@@ -110,6 +110,7 @@ export function LiveTracker({
 
   const watchIdRef = React.useRef<number | null>(null);
   const nativeWatcherIdRef = React.useRef<string | null>(null);
+  const nativeWatchGenRef = React.useRef(0);
   const [isNativeBg, setIsNativeBg] = React.useState(false);
   const wakeLockRef = React.useRef<{
     release: () => Promise<void>;
@@ -117,6 +118,7 @@ export function LiveTracker({
   } | null>(null);
   const syncTimerRef = React.useRef<number | null>(null);
   const beaconTimerRef = React.useRef<number | null>(null);
+  const beaconToggleBusyRef = React.useRef(false);
   const heartbeatTimerRef = React.useRef<number | null>(null);
   const lastFixAtMsRef = React.useRef<number>(0);
   const gpsQueueRef = React.useRef<Promise<void>>(Promise.resolve());
@@ -128,6 +130,11 @@ export function LiveTracker({
   const lastSplitAnnouncedRef = React.useRef(0);
   const slowTicksRef = React.useRef(0);
   const autoPausedRef = React.useRef(false);
+  const lastAutoPauseFixRef = React.useRef<{ lat: number; lng: number; timestampMs: number } | null>(null);
+  const pocketUnlockTapRef = React.useRef<number>(0);
+  const pocketHoldTimerRef = React.useRef<number | null>(null);
+  const guidanceIndexRef = React.useRef<number>(0);
+  const [pocketUnlockHolding, setPocketUnlockHolding] = React.useState(false);
 
   const [recoverable, setRecoverable] = React.useState<TrackingSessionSnapshot | null>(null);
   const [showSaveModal, setShowSaveModal] = React.useState(false);
@@ -176,11 +183,14 @@ export function LiveTracker({
         const data = await res.json();
         const act = data.activity;
         if (!act) return;
+        const acceptedGeom: Array<[number, number]> = Array.isArray(act.points)
+          ? act.points
+              .filter((p: { isFilteredOut?: boolean }) => !p.isFilteredOut)
+              .map((p: { lng: number; lat: number }) => [p.lng, p.lat])
+          : [];
         const geom: Array<[number, number]> =
-          Array.isArray(act.points) && act.points.length >= 2
-            ? act.points
-                .filter((p: { isFilteredOut?: boolean }) => !p.isFilteredOut)
-                .map((p: { lng: number; lat: number }) => [p.lng, p.lat])
+          acceptedGeom.length >= 2
+            ? acceptedGeom
             : act.summaryPolyline
               ? decodePolyline(act.summaryPolyline).map(([lat, lng]) => [lng, lat])
               : [];
@@ -246,7 +256,14 @@ export function LiveTracker({
 
   const guidance = React.useMemo(() => {
     if (!guideRoute || !store.lastPoint) return null;
-    return computeRouteGuidance(store.lastPoint.lat, store.lastPoint.lng, guideRoute.geometry);
+    const res = computeRouteGuidance(
+      store.lastPoint.lat,
+      store.lastPoint.lng,
+      guideRoute.geometry,
+      { previousIndex: guidanceIndexRef.current }
+    );
+    guidanceIndexRef.current = res.nearestIndex;
+    return res;
   }, [guideRoute, store.lastPoint]);
 
   // Live refs so watchPosition never reads stale closure values when toggled mid-workout
@@ -366,6 +383,7 @@ export function LiveTracker({
 
   React.useEffect(() => {
     return () => {
+      nativeWatchGenRef.current += 1;
       if (watchIdRef.current !== null && typeof navigator !== "undefined") {
         navigator.geolocation?.clearWatch(watchIdRef.current);
       }
@@ -376,6 +394,7 @@ export function LiveTracker({
       if (syncTimerRef.current !== null) window.clearInterval(syncTimerRef.current);
       if (beaconTimerRef.current !== null) window.clearInterval(beaconTimerRef.current);
       if (heartbeatTimerRef.current !== null) window.clearInterval(heartbeatTimerRef.current);
+      if (pocketHoldTimerRef.current !== null) window.clearTimeout(pocketHoldTimerRef.current);
       void wakeLockRef.current?.release().catch(() => {});
     };
   }, []);
@@ -445,25 +464,38 @@ export function LiveTracker({
       toast.error("Supabase must be configured to share a Live Safety Beacon link.");
       return;
     }
-    if (beaconEnabled) {
-      setBeaconEnabled(false);
-      if (beaconTimerRef.current) window.clearInterval(beaconTimerRef.current);
-      if (store.sessionId) {
-        await fetch(`/api/beacon?sessionId=${encodeURIComponent(store.sessionId)}`, {
-          method: "DELETE",
-        });
+    if (beaconToggleBusyRef.current) return;
+    beaconToggleBusyRef.current = true;
+    try {
+      if (beaconEnabled) {
+        setBeaconEnabled(false);
+        if (beaconTimerRef.current !== null) {
+          window.clearInterval(beaconTimerRef.current);
+          beaconTimerRef.current = null;
+        }
+        if (store.sessionId) {
+          await fetch(`/api/beacon?sessionId=${encodeURIComponent(store.sessionId)}`, {
+            method: "DELETE",
+          }).catch(() => {});
+        }
+        setBeaconToken(null);
+        toast.info("Live Safety Beacon stopped.");
+        return;
       }
-      setBeaconToken(null);
-      toast.info("Live Safety Beacon stopped.");
-      return;
-    }
 
-    setBeaconEnabled(true);
-    await pushBeaconUpdate();
-    beaconTimerRef.current = window.setInterval(() => {
-      void pushBeaconUpdate();
-    }, 10_000);
-    toast.success("Live Safety Beacon enabled! Share the link with family or friends.");
+      if (beaconTimerRef.current !== null) {
+        window.clearInterval(beaconTimerRef.current);
+        beaconTimerRef.current = null;
+      }
+      setBeaconEnabled(true);
+      await pushBeaconUpdate();
+      beaconTimerRef.current = window.setInterval(() => {
+        void pushBeaconUpdate();
+      }, 10_000);
+      toast.success("Live Safety Beacon enabled! Share the link with family or friends.");
+    } finally {
+      beaconToggleBusyRef.current = false;
+    }
   };
 
   const requestWakeLock = async () => {
@@ -508,6 +540,7 @@ export function LiveTracker({
     if (s.points.length === 0) return;
 
     syncingRef.current = true;
+    const writeVersionAtStart = s.localWriteVersion;
     s.setSyncState("syncing", s.unsyncedCount);
     try {
       const result = await syncSessionBatch(
@@ -516,12 +549,12 @@ export function LiveTracker({
         new Date(s.startedAtMs).toISOString()
       );
       if (result.error) {
-        s.setSyncState("error", result.remainingCount, result.error);
+        s.setSyncState("error", result.remainingCount, result.error, writeVersionAtStart);
         if (result.offline) {
           await registerBackgroundSyncTag();
         }
       } else {
-        s.setSyncState("synced", result.remainingCount, null);
+        s.setSyncState("synced", result.remainingCount, null, writeVersionAtStart);
       }
     } finally {
       syncingRef.current = false;
@@ -529,6 +562,7 @@ export function LiveTracker({
   }, [canSyncCloud]);
 
   const stopGpsWatch = () => {
+    nativeWatchGenRef.current += 1;
     if (watchIdRef.current !== null) {
       navigator.geolocation?.clearWatch(watchIdRef.current);
       watchIdRef.current = null;
@@ -549,175 +583,229 @@ export function LiveTracker({
   };
 
   const handleGpsPosition = (position: GeolocationPosition) => {
-    // Serialize async processing so concurrent ticks never collide on nextSeq or lastPoint
+    // Serialize async processing so concurrent ticks never collide on nextSeq or lastPoint.
+    // Always catch errors so a single transient failure (e.g. IndexedDB Abort/Quota)
+    // can never permanently break the promise chain and kill GPS tracking.
     gpsQueueRef.current = gpsQueueRef.current.then(async () => {
-      const s = useTrackingStore.getState();
-      const isAutoPaused = s.status === "paused" && autoPausedRef.current;
-      if (s.status !== "recording" && s.status !== "interrupted" && !isAutoPaused) return;
+      try {
+        const s = useTrackingStore.getState();
+        const isAutoPaused = s.status === "paused" && autoPausedRef.current;
+        if (s.status !== "recording" && s.status !== "interrupted" && !isAutoPaused) return;
 
-      const nowMs = position.timestamp || Date.now();
-      lastFixAtMsRef.current = Date.now();
+        const nowMs = position.timestamp || Date.now();
+        lastFixAtMsRef.current = Date.now();
 
-      const rawLat = position.coords.latitude;
-      const rawLng = position.coords.longitude;
-      const accuracyM = Number.isFinite(position.coords.accuracy)
-        ? position.coords.accuracy
-        : null;
-
-      const prevAccepted = s.lastPoint
-        ? {
-            lat: s.lastPoint.rawLat ?? s.lastPoint.lat,
-            lng: s.lastPoint.rawLng ?? s.lastPoint.lng,
-            timestampMs: s.lastPoint.timestampMs,
-            accuracyM: s.lastPoint.accuracyM,
-            segmentIndex: s.lastPoint.segmentIndex,
-          }
-        : null;
-
-      // 1. FILTER RAW FIX FIRST so teleports/(0,0)/poor-accuracy (>25m) glitches NEVER poison Kalman!
-      const rawDecision = evaluateGpsPoint(
-        {
-          lat: rawLat,
-          lng: rawLng,
-          timestampMs: nowMs,
-          accuracyM,
-          segmentIndex: s.currentSegmentIndex,
-        },
-        prevAccepted,
-        s.sportType
-      );
-
-      // Compute displacement-based speed fallback when device reports coords.speed === null
-      const sensorSpeedMps =
-        position.coords.speed !== null &&
-        Number.isFinite(position.coords.speed) &&
-        position.coords.speed >= 0
-          ? position.coords.speed
+        const rawLat = position.coords.latitude;
+        const rawLng = position.coords.longitude;
+        const rawAccuracyM = Number.isFinite(position.coords.accuracy)
+          ? position.coords.accuracy
           : null;
-      const dtFromPrevSec = prevAccepted
-        ? Math.max(0, (nowMs - prevAccepted.timestampMs) / 1000)
-        : 0;
-      const derivedSpeedMps =
-        sensorSpeedMps !== null
-          ? sensorSpeedMps
-          : rawDecision.accepted && !rawDecision.isGap && dtFromPrevSec > 0
-            ? rawDecision.distanceFromPrevMeters / dtFromPrevSec
-            : null;
+        // Clamp accuracy/altitude/speed sent to storage & sync so a single outlier fix
+        // can never trigger HTTP 400 and poison an entire batch.
+        const accuracyM =
+          rawAccuracyM !== null ? Math.max(0, Math.min(10_000, rawAccuracyM)) : null;
 
-      // 2. Smart Auto-Pause: actually pause timers & bump segmentIndex on resume!
-      if (autoPauseSettingRef.current && derivedSpeedMps !== null) {
-        if (derivedSpeedMps < 0.45) {
-          slowTicksRef.current += 1;
-          if (slowTicksRef.current >= 4 && !autoPausedRef.current && s.status === "recording") {
-            autoPausedRef.current = true;
-            s.pauseSession(nowMs);
-            kalmanRef.current.reset();
-            triggerHaptic("pause");
-            speakCue("Auto paused", audioCuesRef.current);
-            const snap = useTrackingStore.getState().getSnapshot();
-            if (snap) await saveLocalSession(snap);
-            return;
-          }
-        } else if (derivedSpeedMps > 0.85) {
-          slowTicksRef.current = 0;
-          if (autoPausedRef.current) {
-            autoPausedRef.current = false;
-            s.resumeSession(nowMs);
-            kalmanRef.current.reset();
-            triggerHaptic("resume");
-            speakCue("Auto resumed", audioCuesRef.current);
+        const prevAccepted = s.lastPoint
+          ? {
+              lat: s.lastPoint.rawLat ?? s.lastPoint.lat,
+              lng: s.lastPoint.rawLng ?? s.lastPoint.lng,
+              timestampMs: s.lastPoint.timestampMs,
+              accuracyM: s.lastPoint.accuracyM,
+              segmentIndex: s.lastPoint.segmentIndex,
+            }
+          : null;
+
+        // 1. FILTER RAW FIX FIRST so teleports/(0,0)/poor-accuracy (>25m) glitches NEVER poison Kalman!
+        const rawDecision = evaluateGpsPoint(
+          {
+            lat: rawLat,
+            lng: rawLng,
+            timestampMs: nowMs,
+            accuracyM: rawAccuracyM,
+            segmentIndex: s.currentSegmentIndex,
+          },
+          prevAccepted,
+          s.sportType
+        );
+
+        // Compute displacement-based speed fallback when device reports coords.speed === null.
+        // While auto-paused, track speed against the most recent auto-pause fix so resuming
+        // after a >25s stop never deadlocks on rawDecision.isGap === true.
+        const sensorSpeedMps =
+          position.coords.speed !== null &&
+          Number.isFinite(position.coords.speed) &&
+          position.coords.speed >= 0 &&
+          position.coords.speed <= 200
+            ? position.coords.speed
+            : null;
+        const dtFromPrevSec = prevAccepted
+          ? Math.max(0, (nowMs - prevAccepted.timestampMs) / 1000)
+          : 0;
+
+        let derivedSpeedMps: number | null = sensorSpeedMps;
+        if (derivedSpeedMps === null) {
+          if (autoPausedRef.current && Number.isFinite(rawLat) && Number.isFinite(rawLng)) {
+            const refFix = lastAutoPauseFixRef.current;
+            if (refFix) {
+              const apDt = (nowMs - refFix.timestampMs) / 1000;
+              if (apDt > 0) {
+                const apDist = haversineDistanceMeters(refFix.lat, refFix.lng, rawLat, rawLng);
+                const apSpeed = apDist / apDt;
+                // Accept only physically plausible speed to avoid resuming on teleports
+                if (apSpeed <= 32) {
+                  derivedSpeedMps = apSpeed;
+                }
+              }
+            }
+          } else if (rawDecision.accepted && !rawDecision.isGap && dtFromPrevSec > 0) {
+            derivedSpeedMps = rawDecision.distanceFromPrevMeters / dtFromPrevSec;
           }
         }
-      }
 
-      // If still auto-paused, do not record stationary points or advance timers
-      if (autoPausedRef.current) {
-        return;
-      }
+        // Update auto-pause reference fix while stationary so dt stays fresh across long stops
+        if (
+          autoPausedRef.current &&
+          Number.isFinite(rawLat) &&
+          Number.isFinite(rawLng) &&
+          (rawAccuracyM === null || rawAccuracyM <= 25)
+        ) {
+          lastAutoPauseFixRef.current = { lat: rawLat, lng: rawLng, timestampMs: nowMs };
+        }
 
-      const activeState = useTrackingStore.getState();
+        // 2. Smart Auto-Pause: actually pause timers & bump segmentIndex on resume!
+        let didAutoResumeThisFix = false;
+        if (autoPauseSettingRef.current && derivedSpeedMps !== null) {
+          if (derivedSpeedMps < 0.45) {
+            slowTicksRef.current += 1;
+            if (slowTicksRef.current >= 4 && !autoPausedRef.current && s.status === "recording") {
+              autoPausedRef.current = true;
+              lastAutoPauseFixRef.current =
+                Number.isFinite(rawLat) && Number.isFinite(rawLng)
+                  ? { lat: rawLat, lng: rawLng, timestampMs: nowMs }
+                  : null;
+              s.pauseSession(nowMs);
+              kalmanRef.current.reset();
+              triggerHaptic("pause");
+              speakCue("Auto paused", audioCuesRef.current);
+              const snap = useTrackingStore.getState().getSnapshot();
+              if (snap) await saveLocalSession(snap);
+              return;
+            }
+          } else if (derivedSpeedMps > 0.85) {
+            slowTicksRef.current = 0;
+            if (autoPausedRef.current) {
+              autoPausedRef.current = false;
+              lastAutoPauseFixRef.current = null;
+              didAutoResumeThisFix = true;
+              s.resumeSession(nowMs);
+              kalmanRef.current.reset();
+              triggerHaptic("resume");
+              speakCue("Auto resumed", audioCuesRef.current);
+            }
+          }
+        }
 
-      // 3. Smooth only accepted fixes with 2D velocity Kalman filter (preserving rawLat/rawLng!)
-      const finalCoords =
-        rawDecision.accepted && useKalmanRef.current
-          ? kalmanRef.current.process(rawLat, rawLng, accuracyM, nowMs)
-          : { lat: rawLat, lng: rawLng };
+        // If still auto-paused, do not record stationary points or advance timers
+        if (autoPausedRef.current) {
+          return;
+        }
 
-      if (rawDecision.isGap && prevAccepted) {
-        kalmanRef.current.reset();
-        activeState.markInterrupted(
-          nowMs,
-          "gps_timeout",
-          Math.round((nowMs - prevAccepted.timestampMs) / 1000)
-        );
-      }
+        const activeState = useTrackingStore.getState();
 
-      // Reject stale HR readings older than 15 seconds
-      const currentHr =
-        bleLastUpdatedRef.current && Date.now() - bleLastUpdatedRef.current < 15_000
-          ? latestBpmRef.current
-          : null;
+        // 3. Smooth only accepted fixes with 2D velocity Kalman filter (preserving rawLat/rawLng!)
+        const finalCoords =
+          rawDecision.accepted && useKalmanRef.current
+            ? kalmanRef.current.process(rawLat, rawLng, accuracyM, nowMs)
+            : { lat: rawLat, lng: rawLng };
 
-      const point: GpsPoint = {
-        clientPointId: `${activeState.sessionId}-pt-${activeState.nextSeq}-${nowMs}`,
-        sessionId: activeState.sessionId!,
-        seq: activeState.nextSeq,
-        segmentIndex: activeState.currentSegmentIndex,
-        recordedAt: new Date(nowMs).toISOString(),
-        timestampMs: nowMs,
-        lat: finalCoords.lat,
-        lng: finalCoords.lng,
-        rawLat,
-        rawLng,
-        altitudeM:
-          position.coords.altitude !== null && Number.isFinite(position.coords.altitude)
+        if (rawDecision.isGap && prevAccepted && !didAutoResumeThisFix) {
+          kalmanRef.current.reset();
+          activeState.markInterrupted(
+            nowMs,
+            "gps_timeout",
+            Math.round((nowMs - prevAccepted.timestampMs) / 1000)
+          );
+        }
+
+        // Reject stale HR readings older than 15 seconds
+        const currentHr =
+          bleLastUpdatedRef.current && Date.now() - bleLastUpdatedRef.current < 15_000
+            ? latestBpmRef.current
+            : null;
+
+        const altitudeM =
+          position.coords.altitude !== null &&
+          Number.isFinite(position.coords.altitude) &&
+          position.coords.altitude >= -500 &&
+          position.coords.altitude <= 10_000
             ? position.coords.altitude
-            : null,
-        accuracyM,
-        altitudeAccuracyM:
+            : null;
+        const altitudeAccuracyM =
           position.coords.altitudeAccuracy !== null &&
           Number.isFinite(position.coords.altitudeAccuracy)
-            ? position.coords.altitudeAccuracy
-            : null,
-        speedMps: sensorSpeedMps,
-        headingDeg:
+            ? Math.max(0, Math.min(10_000, position.coords.altitudeAccuracy))
+            : null;
+        const headingDeg =
           position.coords.heading !== null &&
           Number.isFinite(position.coords.heading) &&
-          position.coords.heading >= 0
+          position.coords.heading >= 0 &&
+          position.coords.heading <= 360
             ? position.coords.heading
-            : null,
-        heartRate: currentHr,
-        cadence: null,
-        isFilteredOut: !rawDecision.accepted,
-        filterReason: rawDecision.reason,
-        synced: false,
-      };
+            : null;
 
-      activeState.addPoint(
-        point,
-        !point.isFilteredOut && !rawDecision.isGap ? rawDecision.distanceFromPrevMeters : 0
-      );
-      await appendLocalGpsPoint(point);
-
-      // Hands-free audio split announcement every 1 km / 1 mi using live refs
-      const nextState = useTrackingStore.getState();
-      const activeUnit = unitRef.current;
-      const splitUnitMeters = activeUnit === "mi" ? 1609.344 : 1000;
-      const completedSplits = Math.floor(nextState.distanceMeters / splitUnitMeters);
-      if (completedSplits > lastSplitAnnouncedRef.current) {
-        lastSplitAnnouncedRef.current = completedSplits;
-        triggerHaptic("split");
-        announceSplitCue({
-          splitNumber: completedSplits,
-          unit: activeUnit,
-          paceSecPerKm: nextState.avgPaceSecPerKm,
+        const point: GpsPoint = {
+          clientPointId: `${activeState.sessionId}-pt-${activeState.nextSeq}-${nowMs}`,
+          sessionId: activeState.sessionId!,
+          seq: activeState.nextSeq,
+          segmentIndex: activeState.currentSegmentIndex,
+          recordedAt: new Date(nowMs).toISOString(),
+          timestampMs: nowMs,
+          lat: finalCoords.lat,
+          lng: finalCoords.lng,
+          rawLat,
+          rawLng,
+          altitudeM,
+          accuracyM,
+          altitudeAccuracyM,
+          speedMps: sensorSpeedMps,
+          headingDeg,
           heartRate: currentHr,
-          enabled: audioCuesRef.current,
-        });
-      }
+          cadence: null,
+          isFilteredOut: !rawDecision.accepted,
+          filterReason: rawDecision.reason ? rawDecision.reason.slice(0, 120) : null,
+          synced: false,
+        };
 
-      const snap = nextState.getSnapshot();
-      if (snap) await saveLocalSession(snap);
+        // Never bridge pre-pause distance onto the first point of a newly resumed segment
+        const distanceDelta =
+          !point.isFilteredOut && !rawDecision.isGap && !didAutoResumeThisFix
+            ? rawDecision.distanceFromPrevMeters
+            : 0;
+        activeState.addPoint(point, distanceDelta);
+        await appendLocalGpsPoint(point);
+
+        // Hands-free audio split announcement every 1 km / 1 mi using live refs
+        const nextState = useTrackingStore.getState();
+        const activeUnit = unitRef.current;
+        const splitUnitMeters = activeUnit === "mi" ? 1609.344 : 1000;
+        const completedSplits = Math.floor(nextState.distanceMeters / splitUnitMeters);
+        if (completedSplits > lastSplitAnnouncedRef.current) {
+          lastSplitAnnouncedRef.current = completedSplits;
+          triggerHaptic("split");
+          announceSplitCue({
+            splitNumber: completedSplits,
+            unit: activeUnit,
+            paceSecPerKm: nextState.avgPaceSecPerKm,
+            heartRate: currentHr,
+            enabled: audioCuesRef.current,
+          });
+        }
+
+        const snap = nextState.getSnapshot();
+        if (snap) await saveLocalSession(snap);
+      } catch (err) {
+        console.error("[live-tracker] GPS point processing error:", err);
+      }
     });
   };
 
@@ -728,6 +816,7 @@ export function LiveTracker({
 
     // NATIVE ANDROID/iOS FOREGROUND LOCATION SERVICE (works 100% with screen locked!)
     if (isNativeBackgroundGpsAvailable()) {
+      const watchGen = ++nativeWatchGenRef.current;
       const sport = useTrackingStore.getState().sportType;
       const sportName = sport.charAt(0).toUpperCase() + sport.slice(1);
       void startNativeBackgroundGps({
@@ -768,9 +857,15 @@ export function LiveTracker({
         },
       })
         .then((watcherId) => {
+          // If paused/stopped/unmounted while addWatcher was pending, tear it down immediately!
+          if (watchGen !== nativeWatchGenRef.current) {
+            void stopNativeBackgroundGps(watcherId);
+            return;
+          }
           nativeWatcherIdRef.current = watcherId;
         })
         .catch((err) => {
+          if (watchGen !== nativeWatchGenRef.current) return;
           store.setGpsStatus(
             "error",
             err instanceof Error ? err.message : "Could not start native background GPS."
@@ -843,6 +938,8 @@ export function LiveTracker({
     lastSplitAnnouncedRef.current = 0;
     slowTicksRef.current = 0;
     autoPausedRef.current = false;
+    lastAutoPauseFixRef.current = null;
+    guidanceIndexRef.current = 0;
 
     // Ask browser to protect IndexedDB GPS queue from automatic storage eviction
     try {
@@ -944,9 +1041,18 @@ export function LiveTracker({
         return;
       }
 
-      if (beaconTimerRef.current) window.clearInterval(beaconTimerRef.current);
+      if (beaconTimerRef.current !== null) {
+        window.clearInterval(beaconTimerRef.current);
+        beaconTimerRef.current = null;
+      }
       setBeaconEnabled(false);
       setBeaconToken(null);
+      kalmanRef.current.reset();
+      lastSplitAnnouncedRef.current = 0;
+      slowTicksRef.current = 0;
+      autoPausedRef.current = false;
+      lastAutoPauseFixRef.current = null;
+      guidanceIndexRef.current = 0;
 
       await deleteLocalSession(s.sessionId);
       triggerHaptic("finish");
@@ -962,9 +1068,23 @@ export function LiveTracker({
 
   const handleDiscard = async () => {
     stopGpsWatch();
-    if (beaconTimerRef.current) window.clearInterval(beaconTimerRef.current);
+    if (beaconTimerRef.current !== null) {
+      window.clearInterval(beaconTimerRef.current);
+      beaconTimerRef.current = null;
+    }
+    if (beaconEnabled && canSyncCloud && store.sessionId) {
+      await fetch(`/api/beacon?sessionId=${encodeURIComponent(store.sessionId)}`, {
+        method: "DELETE",
+      }).catch(() => {});
+    }
     setBeaconEnabled(false);
     setBeaconToken(null);
+    kalmanRef.current.reset();
+    lastSplitAnnouncedRef.current = 0;
+    slowTicksRef.current = 0;
+    autoPausedRef.current = false;
+    lastAutoPauseFixRef.current = null;
+    guidanceIndexRef.current = 0;
     if (store.sessionId) {
       await deleteLocalSession(store.sessionId);
     }
@@ -976,7 +1096,15 @@ export function LiveTracker({
   const handleRecoverSession = async () => {
     if (!recoverable) return;
     const pts = await getLocalSessionPoints(recoverable.sessionId);
+    kalmanRef.current.reset();
+    slowTicksRef.current = 0;
+    autoPausedRef.current = false;
+    lastAutoPauseFixRef.current = null;
+    guidanceIndexRef.current = 0;
     store.restoreSnapshot(recoverable, pts);
+    const restoredDist = useTrackingStore.getState().distanceMeters;
+    const splitUnitMeters = unitRef.current === "mi" ? 1609.344 : 1000;
+    lastSplitAnnouncedRef.current = Math.floor(restoredDist / splitUnitMeters);
     setRecoverable(null);
     toast.success(`Recovered ${pts.length} GPS points from local storage.`);
   };
@@ -1550,12 +1678,55 @@ export function LiveTracker({
             <Button
               variant="outline"
               size="xl"
-              onDoubleClick={() => setPocketMode(false)}
-              onClick={() => toast.info("Double-tap Unlock to exit Pocket Mode.")}
-              className="w-full rounded-2xl border-neutral-800 bg-neutral-950 text-neutral-300 hover:bg-neutral-900"
+              onPointerDown={() => {
+                setPocketUnlockHolding(true);
+                if (pocketHoldTimerRef.current !== null) {
+                  window.clearTimeout(pocketHoldTimerRef.current);
+                }
+                pocketHoldTimerRef.current = window.setTimeout(() => {
+                  pocketHoldTimerRef.current = null;
+                  setPocketUnlockHolding(false);
+                  setPocketMode(false);
+                }, 700);
+              }}
+              onPointerUp={() => {
+                setPocketUnlockHolding(false);
+                if (pocketHoldTimerRef.current !== null) {
+                  window.clearTimeout(pocketHoldTimerRef.current);
+                  pocketHoldTimerRef.current = null;
+                }
+              }}
+              onPointerLeave={() => {
+                setPocketUnlockHolding(false);
+                if (pocketHoldTimerRef.current !== null) {
+                  window.clearTimeout(pocketHoldTimerRef.current);
+                  pocketHoldTimerRef.current = null;
+                }
+              }}
+              onPointerCancel={() => {
+                setPocketUnlockHolding(false);
+                if (pocketHoldTimerRef.current !== null) {
+                  window.clearTimeout(pocketHoldTimerRef.current);
+                  pocketHoldTimerRef.current = null;
+                }
+              }}
+              onClick={() => {
+                // Also allow quick double-tap (manual timestamp check works on touch PWAs where dblclick doesn't)
+                const now = Date.now();
+                if (now - pocketUnlockTapRef.current < 450) {
+                  pocketUnlockTapRef.current = 0;
+                  setPocketMode(false);
+                } else {
+                  pocketUnlockTapRef.current = now;
+                  toast.info("Hold button or tap twice quickly to unlock Pocket Mode.");
+                }
+              }}
+              className={`w-full rounded-2xl border-neutral-800 bg-neutral-950 text-neutral-300 hover:bg-neutral-900 touch-none select-none transition-transform ${
+                pocketUnlockHolding ? "scale-[0.98] border-primary text-white" : ""
+              }`}
             >
               <Unlock className="h-5 w-5" />
-              Double-Tap to Unlock
+              {pocketUnlockHolding ? "Keep Holding…" : "Hold or Double-Tap to Unlock"}
             </Button>
             <p className="text-[10px] text-neutral-700">
               Do NOT press the hardware power button — Android/iOS stops browser GPS when the screen locks. This black OLED view saves battery while recording continuously.

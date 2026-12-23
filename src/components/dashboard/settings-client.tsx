@@ -5,6 +5,8 @@ import { useRouter } from "next/navigation";
 import { Download, Loader2, Save, Shield, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { PinLockSettings } from "@/components/settings/pin-lock-settings";
+import { lockPinSession } from "@/lib/security/pin-lock";
+import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Textarea } from "@/components/ui/input";
@@ -40,6 +42,13 @@ export function SettingsClient({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmedZone = privacyZoneMeters.trim();
+    const parsedZone = trimmedZone === "" ? NaN : Number(trimmedZone);
+    if (!Number.isFinite(parsedZone) || parsedZone < 0 || parsedZone > 2000) {
+      toast.error("Enter a privacy zone between 0 and 2000 meters.");
+      return;
+    }
+
     setSaving(true);
     try {
       const res = await fetch("/api/profile", {
@@ -52,7 +61,7 @@ export function SettingsClient({
           preferredUnit,
           weightKg: weightKg ? Number(weightKg) : null,
           privacyDefault,
-          privacyZoneMeters: Number(privacyZoneMeters),
+          privacyZoneMeters: parsedZone,
         }),
       });
       const data = await res.json();
@@ -62,6 +71,8 @@ export function SettingsClient({
       }
       toast.success("Profile and privacy settings saved.");
       router.refresh();
+    } catch {
+      toast.error("Network error while saving settings.");
     } finally {
       setSaving(false);
     }
@@ -81,9 +92,16 @@ export function SettingsClient({
         toast.error(data.error || "Could not delete account.");
         return;
       }
+      lockPinSession(userId);
+      const supabase = createSupabaseBrowserClient();
+      if (supabase) {
+        await supabase.auth.signOut().catch(() => {});
+      }
       toast.success("Account permanently deleted.");
       router.push("/");
       router.refresh();
+    } catch {
+      toast.error("Network error while deleting account. Please try again.");
     } finally {
       setDeleting(false);
     }

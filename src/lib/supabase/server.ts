@@ -9,6 +9,10 @@ import {
 } from "@/lib/env";
 import { withPersistentSessionCookie } from "@/lib/supabase/cookie-options";
 
+if (typeof window !== "undefined") {
+  throw new Error("src/lib/supabase/server.ts can only be imported on the server.");
+}
+
 export async function createSupabaseServerClient() {
   if (!isSupabaseConfigured()) {
     return null;

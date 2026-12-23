@@ -3,7 +3,10 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthenticatedUser } from "@/lib/supabase/server";
 import { sportTypeSchema } from "@/lib/validation/schemas";
-import { listUserActivities } from "@/services/activities";
+import { listAllUserActivities } from "@/services/activities";
+
+const KM_PER_MI = 1.609344;
+const M_PER_FT = 0.3048;
 
 const createGoalSchema = z.object({
   title: z.string().trim().min(2).max(120),
@@ -11,7 +14,7 @@ const createGoalSchema = z.object({
   goalType: z.enum(["distance", "duration", "activities", "elevation"]),
   period: z.enum(["weekly", "monthly", "yearly"]),
   targetValue: z.number().finite().positive().max(100_000),
-  unit: z.string().min(1).max(16),
+  unit: z.string().trim().min(1).max(16),
 });
 
 export async function GET() {
@@ -20,6 +23,12 @@ export async function GET() {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
   }
 
+  const now = new Date();
+  const weekStart = startOfWeek(now, { weekStartsOn: 1 }).getTime();
+  const monthStart = startOfMonth(now).getTime();
+  const yearStart = startOfYear(now).getTime();
+  const earliestMs = Math.min(weekStart, monthStart, yearStart);
+
   const [{ data: goals, error }, activities] = await Promise.all([
     supabase
       .from("user_goals")
@@ -27,42 +36,46 @@ export async function GET() {
       .eq("user_id", user.id)
       .eq("is_active", true)
       .order("created_at", { ascending: false }),
-    listUserActivities(user.id, { limit: 300 }),
+    listAllUserActivities(user.id, { fromIso: new Date(earliestMs).toISOString() }),
   ]);
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-
-  const now = new Date();
-  const weekStart = startOfWeek(now, { weekStartsOn: 1 }).getTime();
-  const monthStart = startOfMonth(now).getTime();
-  const yearStart = startOfYear(now).getTime();
 
   const enriched = (goals ?? []).map((g) => {
     const startMs =
       g.period === "weekly" ? weekStart : g.period === "monthly" ? monthStart : yearStart;
     const matching = activities.filter((a) => {
-      if (a.status === "discarded") return false;
+      if (a.status !== "completed") return false;
       if (g.sport_type && a.sportType !== g.sport_type) return false;
       return Date.parse(a.startedAt) >= startMs;
     });
 
+    const unitLower = String(g.unit ?? "").toLowerCase().trim();
     let currentValue = 0;
     if (g.goal_type === "distance") {
-      currentValue = matching.reduce((s, a) => s + a.distanceMeters / 1000, 0);
+      const km = matching.reduce((s, a) => s + a.distanceMeters / 1000, 0);
+      currentValue = unitLower === "mi" || unitLower === "miles" ? km / KM_PER_MI : km;
     } else if (g.goal_type === "duration") {
-      currentValue = matching.reduce((s, a) => s + a.movingTimeSec / 60, 0);
+      const min = matching.reduce((s, a) => s + a.movingTimeSec / 60, 0);
+      currentValue =
+        unitLower === "hr" || unitLower === "hrs" || unitLower === "h" ? min / 60 : min;
     } else if (g.goal_type === "elevation") {
-      currentValue = matching.reduce((s, a) => s + a.elevationGainM, 0);
+      const m = matching.reduce((s, a) => s + a.elevationGainM, 0);
+      currentValue = unitLower === "ft" || unitLower === "feet" ? m / M_PER_FT : m;
     } else {
       currentValue = matching.length;
     }
 
-    const pct = Math.min(100, Math.round((currentValue / Number(g.target_value)) * 100));
+    const target = Number(g.target_value);
+    const pct =
+      Number.isFinite(target) && target > 0
+        ? Math.min(100, Math.round((currentValue / target) * 100))
+        : 0;
     return {
       ...g,
       currentValue: Number(currentValue.toFixed(1)),
       progressPct: pct,
-      completed: currentValue >= Number(g.target_value),
+      completed: Number.isFinite(target) && target > 0 && currentValue >= target,
     };
   });
 

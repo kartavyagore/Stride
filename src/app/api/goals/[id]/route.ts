@@ -16,12 +16,15 @@ export async function DELETE(
     return NextResponse.json({ error: "Invalid goal ID." }, { status: 400 });
   }
 
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from("user_goals")
     .delete()
     .eq("id", id)
-    .eq("user_id", user.id);
+    .eq("user_id", user.id)
+    .select("id")
+    .maybeSingle();
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  if (!data) return NextResponse.json({ error: "Goal not found." }, { status: 404 });
   return NextResponse.json({ ok: true });
 }

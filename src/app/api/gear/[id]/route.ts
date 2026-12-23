@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthenticatedUser } from "@/lib/supabase/server";
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const patchGearSchema = z.object({
   isRetired: z.boolean().optional(),
   isDefault: z.boolean().optional(),
@@ -18,6 +20,10 @@ export async function PATCH(
   }
 
   const { id } = await context.params;
+  if (!UUID_RE.test(id)) {
+    return NextResponse.json({ error: "Invalid gear ID." }, { status: 400 });
+  }
+
   const json = await request.json().catch(() => null);
   const parsed = patchGearSchema.safeParse(json);
   if (!parsed.success) {
@@ -31,15 +37,34 @@ export async function PATCH(
     updates.max_distance_meters = parsed.data.maxDistanceMeters;
   }
 
+  if (Object.keys(updates).length === 0) {
+    return NextResponse.json({ error: "No fields provided to update." }, { status: 400 });
+  }
+
   const { data, error } = await supabase
     .from("gear_items")
     .update(updates)
     .eq("id", id)
     .eq("user_id", user.id)
     .select("*")
-    .single();
+    .maybeSingle();
 
   if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+  if (!data) return NextResponse.json({ error: "Gear item not found." }, { status: 404 });
+
+  // Clear other defaults in the same category AFTER update succeeds
+  if (parsed.data.isDefault === true) {
+    const { error: clearErr } = await supabase
+      .from("gear_items")
+      .update({ is_default: false })
+      .eq("user_id", user.id)
+      .eq("category", data.category)
+      .neq("id", id);
+    if (clearErr) {
+      console.error("[PATCH /api/gear] failed to clear previous default:", clearErr.message);
+    }
+  }
+
   return NextResponse.json({ gear: data });
 }
 
@@ -53,12 +78,19 @@ export async function DELETE(
   }
 
   const { id } = await context.params;
-  const { error } = await supabase
+  if (!UUID_RE.test(id)) {
+    return NextResponse.json({ error: "Invalid gear ID." }, { status: 400 });
+  }
+
+  const { data, error } = await supabase
     .from("gear_items")
     .delete()
     .eq("id", id)
-    .eq("user_id", user.id);
+    .eq("user_id", user.id)
+    .select("id")
+    .maybeSingle();
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  if (!data) return NextResponse.json({ error: "Gear item not found." }, { status: 404 });
   return NextResponse.json({ ok: true });
 }

@@ -205,7 +205,7 @@ export default function LandingPage() {
                     <p className="text-[10px] uppercase tracking-widest text-muted-foreground">
                       AI Tools
                     </p>
-                    <p className="metric-value mt-1 text-2xl font-bold text-primary">8</p>
+                    <p className="metric-value mt-1 text-2xl font-bold text-primary">11</p>
                     <p className="text-[10px] text-muted-foreground">DB-Grounded</p>
                   </div>
                   <div className="rounded-xl border border-border bg-card p-3">

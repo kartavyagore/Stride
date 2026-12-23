@@ -86,17 +86,47 @@ export function countGpsGapBreaks(points: GpsPoint[]): number {
 }
 
 /**
+ * Splits accepted GPS points into contiguous segments broken at `segmentIndex` changes
+ * or GPS gaps (>25s) so OSRM map matching never bridges pauses or tunnels.
+ */
+function splitContiguousSegments(points: GpsPoint[]): GpsPoint[][] {
+  const accepted = points.filter((p) => !p.isFilteredOut).sort((a, b) => a.seq - b.seq);
+  if (accepted.length === 0) return [];
+  const segments: GpsPoint[][] = [[accepted[0]]];
+  for (let i = 1; i < accepted.length; i++) {
+    const prev = accepted[i - 1];
+    const curr = accepted[i];
+    const dtSec = (curr.timestampMs - prev.timestampMs) / 1000;
+    if (curr.segmentIndex !== prev.segmentIndex || dtSec > GPS_GAP_THRESHOLD_SEC) {
+      segments.push([curr]);
+    } else {
+      segments[segments.length - 1].push(curr);
+    }
+  }
+  return segments;
+}
+
+/**
  * Best-effort snap-to-road map matching via OSRM `/match/v1/{profile}`.
- * Rejects implausible matches (ratio outside 0.7x–1.35x of raw GPS distance)
- * so road-network quirks never corrupt real distance.
+ * Rejects implausible matches (ratio outside 0.7x–1.35x of raw GPS distance) and
+ * refuses to bridge across pauses/GPS gaps or disjoint OSRM matchings so road-network
+ * quirks never corrupt real distance or overwrite a gapped route polyline.
  */
 export async function snapRouteToRoads(
   points: GpsPoint[],
   sportType: SportType,
   rawDistanceMeters: number
 ): Promise<MapMatchResult | null> {
-  const accepted = points.filter((p) => !p.isFilteredOut).sort((a, b) => a.seq - b.seq);
-  if (accepted.length < 4 || rawDistanceMeters < 100) return null;
+  const segments = splitContiguousSegments(points);
+  if (segments.length === 0 || rawDistanceMeters < 100) return null;
+
+  // Never merge multiple paused/gapped segments into a single continuous polyline
+  const meaningfulSegments = segments.filter((seg) => seg.length >= 4);
+  if (meaningfulSegments.length !== 1 || segments.length > 1) {
+    return null;
+  }
+
+  const accepted = meaningfulSegments[0];
 
   // Keep request well within public OSRM coordinate limits (<= 70 points)
   const sampled = sampleEvenly(accepted, 70);
@@ -110,8 +140,23 @@ export async function snapRouteToRoads(
     })
     .join(";");
 
+  // Strictly monotonic Unix timestamps help OSRM match loops/out-and-backs cleanly
+  const timestamps: number[] = [];
+  let lastTs = -1;
+  let monotonic = true;
+  for (const p of sampled) {
+    const sec = Math.floor(p.timestampMs / 1000);
+    if (!Number.isFinite(sec) || sec <= lastTs) {
+      monotonic = false;
+      break;
+    }
+    timestamps.push(sec);
+    lastTs = sec;
+  }
+
   const profile = osrmProfile(sportType);
-  const url = `${OSRM_BASE}/match/v1/${profile}/${coordsParam}?overview=full&geometries=geojson&tidy=true&radiuses=${radiusParam}`;
+  const tsQuery = monotonic ? `&timestamps=${timestamps.join(";")}` : "";
+  const url = `${OSRM_BASE}/match/v1/${profile}/${coordsParam}?overview=full&geometries=geojson&tidy=true&radiuses=${radiusParam}${tsQuery}`;
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 5000);
@@ -128,36 +173,30 @@ export async function snapRouteToRoads(
       }>;
     };
 
-    if (data.code !== "Ok" || !Array.isArray(data.matchings) || data.matchings.length === 0) {
+    if (data.code !== "Ok" || !Array.isArray(data.matchings) || data.matchings.length !== 1) {
+      // Do not stitch disjoint matchings with artificial straight-line bridges
       return null;
     }
 
-    const mergedCoords: Array<[number, number]> = [];
-    let totalMatchedDist = 0;
-    let confSum = 0;
-    let confCount = 0;
+    const m = data.matchings[0];
+    const ring = m.geometry?.coordinates;
+    if (!Array.isArray(ring) || ring.length < 2) return null;
 
-    for (const m of data.matchings) {
-      const ring = m.geometry?.coordinates;
-      if (!Array.isArray(ring) || ring.length < 2) continue;
-      for (const c of ring) {
-        if (
-          Array.isArray(c) &&
-          c.length >= 2 &&
-          Number.isFinite(c[0]) &&
-          Number.isFinite(c[1])
-        ) {
-          mergedCoords.push([c[0], c[1]]);
-        }
-      }
-      totalMatchedDist += Number.isFinite(m.distance)
-        ? Number(m.distance)
-        : computeLineDistanceMeters(ring);
-      if (Number.isFinite(m.confidence)) {
-        confSum += Number(m.confidence);
-        confCount += 1;
+    const mergedCoords: Array<[number, number]> = [];
+    for (const c of ring) {
+      if (
+        Array.isArray(c) &&
+        c.length >= 2 &&
+        Number.isFinite(c[0]) &&
+        Number.isFinite(c[1])
+      ) {
+        mergedCoords.push([c[0], c[1]]);
       }
     }
+
+    const totalMatchedDist = Number.isFinite(m.distance)
+      ? Number(m.distance)
+      : computeLineDistanceMeters(mergedCoords);
 
     if (mergedCoords.length < 2 || totalMatchedDist <= 0) return null;
 
@@ -174,7 +213,7 @@ export async function snapRouteToRoads(
     return {
       matchedDistanceMeters: Number(totalMatchedDist.toFixed(1)),
       matchedPolyline: encodePolyline(polyDownsampled),
-      confidence: confCount > 0 ? Number((confSum / confCount).toFixed(2)) : null,
+      confidence: Number.isFinite(m.confidence) ? Number(Number(m.confidence).toFixed(2)) : null,
       provider: "osrm",
     };
   } catch {
@@ -187,6 +226,7 @@ export async function snapRouteToRoads(
 /**
  * Replaces noisy phone GPS altitude (±15–30m drift) with free Open-Meteo DEM
  * terrain elevations sampled cleanly along the route (single batched HTTP call).
+ * Preserves high-precision / barometric device altitude when already reliable.
  */
 export async function fetchDemElevationCorrection(
   points: GpsPoint[]
@@ -194,8 +234,38 @@ export async function fetchDemElevationCorrection(
   const accepted = points.filter((p) => !p.isFilteredOut).sort((a, b) => a.seq - b.seq);
   if (accepted.length < 2) return null;
 
+  // Preserve high-precision / barometric device elevation (e.g. FIT/garmin or accurate vertical fix)
+  const withAlt = accepted.filter(
+    (p) => p.altitudeM !== null && Number.isFinite(p.altitudeM)
+  );
+  const altCoverage = withAlt.length / accepted.length;
+  const highPrecisionAltCount = withAlt.filter(
+    (p) => p.altitudeAccuracyM !== null && Number.isFinite(p.altitudeAccuracyM) && p.altitudeAccuracyM <= 6
+  ).length;
+  if (withAlt.length > 0 && highPrecisionAltCount / withAlt.length >= 0.7) {
+    return null;
+  }
+
   // Open-Meteo supports up to 100 coordinates per query
   const sampled = sampleEvenly(accepted, 100);
+
+  // If the route is so long that 100 DEM samples exceed 250m spacing and the device
+  // already captured >=85% altitude coverage, prefer the denser device profile.
+  if (altCoverage >= 0.85 && sampled.length >= 2) {
+    let approxDist = 0;
+    for (let i = 1; i < sampled.length; i++) {
+      approxDist += haversineDistanceMeters(
+        sampled[i - 1].lat,
+        sampled[i - 1].lng,
+        sampled[i].lat,
+        sampled[i].lng
+      );
+    }
+    const avgSpacingM = approxDist / (sampled.length - 1);
+    if (avgSpacingM > 250) {
+      return null;
+    }
+  }
   const lats = sampled.map((p) => p.lat.toFixed(5)).join(",");
   const lngs = sampled.map((p) => p.lng.toFixed(5)).join(",");
   const url = `${OPEN_METEO_ELEVATION_URL}?latitude=${lats}&longitude=${lngs}`;

@@ -64,12 +64,16 @@ export function buildDeterministicDebrief(params: {
     if (params.weather.windSpeedKmh !== null) parts.push(`${params.weather.windSpeedKmh} km/h wind`);
     if (params.weather.usAqi !== null) parts.push(`US AQI ${params.weather.usAqi}`);
 
-    const stress =
-      params.weather.temperatureC >= 28 || (params.weather.humidityPct ?? 0) >= 75
-        ? " — elevated thermal load likely raised heart rate and effort."
-        : params.weather.usAqi && params.weather.usAqi >= 101
-          ? " — moderate/poor air quality detected; factor this into recovery."
-          : "";
+    const stressParts: string[] = [];
+    const temp = params.weather.temperatureC;
+    const humidity = params.weather.humidityPct ?? 0;
+    if (temp >= 28 || (temp >= 22 && humidity >= 75)) {
+      stressParts.push("elevated thermal load likely raised heart rate and effort");
+    }
+    if (params.weather.usAqi !== null && params.weather.usAqi >= 101) {
+      stressParts.push("moderate/poor air quality detected; factor this into recovery");
+    }
+    const stress = stressParts.length > 0 ? ` — ${stressParts.join("; ")}.` : "";
     environmentNote = `Weather at start: ${parts.join(", ")}${stress}`;
   }
 
@@ -83,7 +87,7 @@ export function buildDeterministicDebrief(params: {
       ? "ESTIMATED: Low aerobic strain — ready for normal training tomorrow."
       : "ESTIMATED: Moderate session — easy movement, walking, or light mobility fits well tomorrow.";
 
-  if (params.cardiacDriftPct !== null && params.cardiacDriftPct > 5) {
+  if (splitStyle !== "single" && params.cardiacDriftPct !== null && params.cardiacDriftPct > 5) {
     pacingAssessment += ` Measured cardiac drift was +${params.cardiacDriftPct}%, suggesting aerobic fatigue or heat stress late in the session.`;
   }
 

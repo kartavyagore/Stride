@@ -50,12 +50,22 @@ export function AnalyticsDashboard({
   unit?: UnitSystem;
 }) {
   const [granularity, setGranularity] = React.useState<AnalyticsGranularity>("weekly");
+  const [anchorNow, setAnchorNow] = React.useState<Date | null>(null);
   const activeTab = TABS.find((t) => t.id === granularity)!;
   const scaleFactor = unit === "mi" ? 1 / 1.609344 : 1;
 
+  React.useEffect(() => {
+    setAnchorNow(new Date());
+  }, []);
+
+  const activeActivities = React.useMemo(
+    () => activities.filter((a) => a.status !== "discarded"),
+    [activities]
+  );
+
   const series = React.useMemo(
-    () => buildAnalyticsSeries(activities, granularity, activeTab.count),
-    [activities, granularity, activeTab.count]
+    () => (anchorNow ? buildAnalyticsSeries(activeActivities, granularity, activeTab.count, anchorNow) : []),
+    [activeActivities, granularity, activeTab.count, anchorNow]
   );
 
   const chartData = React.useMemo(
@@ -72,10 +82,25 @@ export function AnalyticsDashboard({
     [series, scaleFactor, unit]
   );
 
-  const consistency = React.useMemo(() => computeConsistency(activities), [activities]);
-  const wvr = React.useMemo(() => compareWalkingVsRunning(activities), [activities]);
-  const fitnessScore = React.useMemo(() => computeFitnessScoreSeries(activities, 42), [activities]);
-  const heatmap = React.useMemo(() => buildTrainingHeatmap(activities, 12), [activities]);
+  const consistency = React.useMemo(
+    () =>
+      anchorNow
+        ? computeConsistency(activeActivities, anchorNow)
+        : { consistencyPct: 0, activeDaysLast28: 0, currentWeekStreak: 0, totalSessionsLast28: 0 },
+    [activeActivities, anchorNow]
+  );
+  const wvr = React.useMemo(() => compareWalkingVsRunning(activeActivities), [activeActivities]);
+  const fitnessScore = React.useMemo(
+    () =>
+      anchorNow
+        ? computeFitnessScoreSeries(activeActivities, 42, anchorNow)
+        : { series: [], currentScore: 0, delta7d: 0 },
+    [activeActivities, anchorNow]
+  );
+  const heatmap = React.useMemo(
+    () => (anchorNow ? buildTrainingHeatmap(activeActivities, 12, anchorNow) : []),
+    [activeActivities, anchorNow]
+  );
 
   return (
     <div className="space-y-6">
@@ -142,12 +167,12 @@ export function AnalyticsDashboard({
             </p>
             <p className="metric-value mt-1 text-4xl font-bold text-primary">
               {formatDistance(
-                activities.reduce((s, a) => s + a.distanceMeters, 0),
+                activeActivities.reduce((s, a) => s + a.distanceMeters, 0),
                 unit,
                 1
               )}
             </p>
-            <p className="mt-1 text-xs text-muted-foreground">{activities.length} activities</p>
+            <p className="mt-1 text-xs text-muted-foreground">{activeActivities.length} activities</p>
           </CardContent>
         </Card>
       </div>
@@ -232,7 +257,7 @@ export function AnalyticsDashboard({
                 return (
                   <div
                     key={cell.date}
-                    title={`${cell.date}: ${cell.count} session(s), ${(cell.distanceMeters / 1000).toFixed(1)} km, Effort ${cell.effort}`}
+                    title={`${cell.date}: ${cell.count} session(s), ${formatDistance(cell.distanceMeters, unit, 1)}, Effort ${cell.effort}`}
                     className={`aspect-square rounded-sm border ${bg}`}
                   />
                 );

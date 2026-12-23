@@ -4,11 +4,13 @@ import * as React from "react";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { AlertCircle, Bot, Loader2, MessageSquarePlus, Send, Sparkles, User } from "lucide-react";
+import { toast } from "sonner";
 import { CoachMarkdown, CoachToolCard } from "@/components/ai/coach-tool-cards";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import type { UnitSystem } from "@/types/domain";
 
 const SUGGESTIONS = [
   "How is my Fitness Score, readiness, and fatigue right now?",
@@ -20,9 +22,11 @@ const SUGGESTIONS = [
 export function CoachChat({
   aiConfigured,
   initialActivityId,
+  unit = "km",
 }: {
   aiConfigured: boolean;
   initialActivityId?: string;
+  unit?: UnitSystem;
 }) {
   const [input, setInput] = React.useState("");
   const [conversationId, setConversationId] = React.useState<string | null>(null);
@@ -50,42 +54,62 @@ export function CoachChat({
     [initialActivityId, conversationId]
   );
 
-  const { messages, setMessages, sendMessage, status, error } = useChat({ transport });
+  const { messages, setMessages, sendMessage, status, error, stop, clearError } = useChat({
+    id: conversationId ?? (initialActivityId ? `activity-${initialActivityId}` : "default"),
+    transport,
+  });
   const isBusy = status === "submitted" || status === "streaming";
 
   const handleNewThread = async () => {
-    const res = await fetch("/api/ai/conversations", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title: initialActivityId ? "Activity Analysis" : `Coaching ${new Date().toLocaleDateString()}`,
-        activityId: initialActivityId ?? null,
-      }),
-    });
-    if (res.ok) {
+    try {
+      stop();
+      clearError?.();
+      const res = await fetch("/api/ai/conversations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: initialActivityId ? "Activity Analysis" : `Coaching ${new Date().toLocaleDateString()}`,
+          activityId: initialActivityId ?? null,
+        }),
+      });
+      if (!res.ok) {
+        toast.error("Could not create a new thread.");
+        return;
+      }
       const data = await res.json();
       setThreads((prev) => [data.conversation, ...prev]);
       setConversationId(data.conversation.id);
       setMessages([]);
+    } catch {
+      toast.error("Network error while creating thread.");
     }
   };
 
   const handleSelectThread = async (id: string) => {
-    const res = await fetch(`/api/ai/conversations/${id}`);
-    if (!res.ok) return;
-    const data = await res.json();
-    setConversationId(id);
-    if (Array.isArray(data.messages)) {
-      setMessages(
-        data.messages.map((m: { id: string; role: "user" | "assistant"; content: string; parts?: unknown[] }) => ({
-          id: m.id,
-          role: m.role,
-          parts:
-            Array.isArray(m.parts) && m.parts.length > 0
-              ? m.parts
-              : [{ type: "text", text: m.content }],
-        }))
-      );
+    try {
+      stop();
+      clearError?.();
+      const res = await fetch(`/api/ai/conversations/${id}`);
+      if (!res.ok) {
+        toast.error("Could not load conversation thread.");
+        return;
+      }
+      const data = await res.json();
+      setConversationId(id);
+      if (Array.isArray(data.messages)) {
+        setMessages(
+          data.messages.map((m: { id: string; role: "user" | "assistant"; content: string; parts?: unknown[] }) => ({
+            id: m.id,
+            role: m.role,
+            parts:
+              Array.isArray(m.parts) && m.parts.length > 0
+                ? m.parts
+                : [{ type: "text", text: m.content }],
+          }))
+        );
+      }
+    } catch {
+      toast.error("Network error while loading conversation thread.");
     }
   };
 
@@ -118,17 +142,17 @@ export function CoachChat({
       )}
 
       {/* Saved Threads Bar */}
-      <div className="flex flex-wrap items-center gap-2">
-        <Button size="sm" variant="secondary" onClick={handleNewThread} disabled={!aiConfigured}>
+      <div className="flex items-center gap-2 overflow-x-auto pb-1">
+        <Button size="sm" variant="secondary" onClick={handleNewThread} disabled={!aiConfigured} className="shrink-0">
           <MessageSquarePlus className="h-3.5 w-3.5" />
           New Saved Thread
         </Button>
-        {threads.slice(0, 5).map((t) => (
+        {threads.map((t) => (
           <button
             key={t.id}
             type="button"
             onClick={() => void handleSelectThread(t.id)}
-            className={`rounded-lg border px-2.5 py-1 text-[11px] transition-colors ${
+            className={`shrink-0 rounded-lg border px-2.5 py-1 text-[11px] transition-colors ${
               conversationId === t.id
                 ? "border-primary bg-primary/15 text-white"
                 : "border-border bg-card text-muted-foreground hover:text-foreground"
@@ -234,6 +258,7 @@ export function CoachChat({
                           toolName={toolName}
                           state={toolPart.state}
                           output={toolPart.output}
+                          unit={unit}
                         />
                       );
                     }

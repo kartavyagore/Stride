@@ -1,7 +1,10 @@
 import {
-  bigint,
+  bigserial,
   boolean,
+  customType,
+  date,
   doublePrecision,
+  index,
   integer,
   jsonb,
   numeric,
@@ -14,6 +17,18 @@ import {
   uuid,
 } from "drizzle-orm/pg-core";
 import type { MissingDataNote } from "@/types/domain";
+
+const geographyPoint = customType<{ data: string; driverData: string }>({
+  dataType() {
+    return "geography(Point, 4326)";
+  },
+});
+
+const geographyLineString = customType<{ data: string; driverData: string }>({
+  dataType() {
+    return "geography(LineString, 4326)";
+  },
+});
 
 export const sportTypeEnum = pgEnum("sport_type", [
   "running",
@@ -91,7 +106,31 @@ export const follows = pgTable(
       .references(() => profiles.id, { onDelete: "cascade" }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [primaryKey({ columns: [t.followerId, t.followingId] })]
+  (t) => [
+    primaryKey({ columns: [t.followerId, t.followingId] }),
+    index("idx_follows_following").on(t.followingId),
+  ]
+);
+
+export const gearItems = pgTable(
+  "gear_items",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => profiles.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    brand: text("brand"),
+    category: text("category").notNull().default("shoes"),
+    totalDistanceMeters: doublePrecision("total_distance_meters").notNull().default(0),
+    maxDistanceMeters: doublePrecision("max_distance_meters").notNull().default(600000),
+    isDefault: boolean("is_default").notNull().default(false),
+    isRetired: boolean("is_retired").notNull().default(false),
+    notes: text("notes"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("idx_gear_items_user").on(t.userId, t.isRetired)]
 );
 
 export const activities = pgTable(
@@ -126,6 +165,9 @@ export const activities = pgTable(
     avgHeartRate: integer("avg_heart_rate"),
     maxHeartRate: integer("max_heart_rate"),
     estimatedCalories: integer("estimated_calories"),
+    routeGeom: geographyLineString("route_geom"),
+    startPoint: geographyPoint("start_point"),
+    endPoint: geographyPoint("end_point"),
     summaryPolyline: text("summary_polyline"),
     pointCount: integer("point_count").notNull().default(0),
     filteredPointCount: integer("filtered_point_count").notNull().default(0),
@@ -135,18 +177,32 @@ export const activities = pgTable(
       .notNull()
       .default([]),
     metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+    // Columns added in migration 0002
+    rpe: integer("rpe"),
+    gearId: uuid("gear_id").references(() => gearItems.id, { onDelete: "set null" }),
+    weatherData: jsonb("weather_data").$type<Record<string, unknown> | null>(),
+    aiDebrief: jsonb("ai_debrief").$type<Record<string, unknown> | null>(),
+    gradeAdjustedPaceSecPerKm: doublePrecision("grade_adjusted_pace_sec_per_km"),
+    trimpLoad: doublePrecision("trimp_load"),
+    hrZoneSeconds: jsonb("hr_zone_seconds").$type<Record<string, number> | null>(),
+    aerobicEfficiency: doublePrecision("aerobic_efficiency"),
+    cardiacDriftPct: doublePrecision("cardiac_drift_pct"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
     uniqueIndex("activities_user_client_session_uniq").on(t.userId, t.clientSessionId),
+    index("idx_activities_user_started").on(t.userId, t.startedAt),
+    index("idx_activities_sport_started").on(t.sportType, t.startedAt),
+    index("idx_activities_visibility_started").on(t.visibility, t.startedAt),
+    index("idx_activities_gear_id").on(t.gearId),
   ]
 );
 
 export const activityPoints = pgTable(
   "activity_points",
   {
-    id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+    id: bigserial("id", { mode: "number" }).primaryKey(),
     activityId: uuid("activity_id")
       .notNull()
       .references(() => activities.id, { onDelete: "cascade" }),
@@ -159,6 +215,7 @@ export const activityPoints = pgTable(
     recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull(),
     lat: doublePrecision("lat").notNull(),
     lng: doublePrecision("lng").notNull(),
+    geom: geographyPoint("geom"),
     altitudeM: doublePrecision("altitude_m"),
     accuracyM: doublePrecision("accuracy_m"),
     altitudeAccuracyM: doublePrecision("altitude_accuracy_m"),
@@ -172,6 +229,7 @@ export const activityPoints = pgTable(
   },
   (t) => [
     uniqueIndex("activity_points_dedup_uniq").on(t.activityId, t.clientPointId),
+    index("idx_activity_points_activity_seq").on(t.activityId, t.seq),
   ]
 );
 
@@ -196,7 +254,10 @@ export const activitySplits = pgTable(
     startSeq: integer("start_seq").notNull().default(0),
     endSeq: integer("end_seq").notNull().default(0),
   },
-  (t) => [uniqueIndex("activity_splits_uniq").on(t.activityId, t.splitNumber)]
+  (t) => [
+    uniqueIndex("activity_splits_uniq").on(t.activityId, t.splitNumber),
+    index("idx_activity_splits_activity").on(t.activityId, t.splitNumber),
+  ]
 );
 
 export const personalRecords = pgTable(
@@ -218,6 +279,7 @@ export const personalRecords = pgTable(
   },
   (t) => [
     uniqueIndex("personal_records_uniq").on(t.userId, t.sportType, t.recordType),
+    index("idx_personal_records_user").on(t.userId, t.sportType),
   ]
 );
 
@@ -235,18 +297,22 @@ export const activityLikes = pgTable(
   (t) => [primaryKey({ columns: [t.activityId, t.userId] })]
 );
 
-export const activityComments = pgTable("activity_comments", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  activityId: uuid("activity_id")
-    .notNull()
-    .references(() => activities.id, { onDelete: "cascade" }),
-  userId: uuid("user_id")
-    .notNull()
-    .references(() => profiles.id, { onDelete: "cascade" }),
-  content: text("content").notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-});
+export const activityComments = pgTable(
+  "activity_comments",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    activityId: uuid("activity_id")
+      .notNull()
+      .references(() => activities.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => profiles.id, { onDelete: "cascade" }),
+    content: text("content").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("idx_activity_comments_activity").on(t.activityId, t.createdAt)]
+);
 
 export const challenges = pgTable("challenges", {
   id: uuid("id").primaryKey().defaultRandom(),
@@ -281,32 +347,40 @@ export const challengeParticipants = pgTable(
   (t) => [primaryKey({ columns: [t.challengeId, t.userId] })]
 );
 
-export const aiConversations = pgTable("ai_conversations", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  userId: uuid("user_id")
-    .notNull()
-    .references(() => profiles.id, { onDelete: "cascade" }),
-  activityId: uuid("activity_id").references(() => activities.id, {
-    onDelete: "set null",
-  }),
-  title: text("title").notNull().default("New Coaching Session"),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-});
+export const aiConversations = pgTable(
+  "ai_conversations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => profiles.id, { onDelete: "cascade" }),
+    activityId: uuid("activity_id").references(() => activities.id, {
+      onDelete: "set null",
+    }),
+    title: text("title").notNull().default("New Coaching Session"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("idx_ai_conversations_user").on(t.userId, t.updatedAt)]
+);
 
-export const aiMessages = pgTable("ai_messages", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  conversationId: uuid("conversation_id")
-    .notNull()
-    .references(() => aiConversations.id, { onDelete: "cascade" }),
-  userId: uuid("user_id")
-    .notNull()
-    .references(() => profiles.id, { onDelete: "cascade" }),
-  role: text("role").notNull(),
-  content: text("content").notNull().default(""),
-  parts: jsonb("parts").$type<unknown[]>().notNull().default([]),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+export const aiMessages = pgTable(
+  "ai_messages",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => aiConversations.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => profiles.id, { onDelete: "cascade" }),
+    role: text("role").notNull(),
+    content: text("content").notNull().default(""),
+    parts: jsonb("parts").$type<unknown[]>().notNull().default([]),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("idx_ai_messages_conversation").on(t.conversationId, t.createdAt)]
+);
 
 export const healthIntegrations = pgTable(
   "health_integrations",
@@ -335,21 +409,13 @@ export const rateLimits = pgTable(
   (t) => [primaryKey({ columns: [t.bucketKey, t.windowStart] })]
 );
 
-export const gearItems = pgTable("gear_items", {
+export const dataExports = pgTable("data_exports", {
   id: uuid("id").primaryKey().defaultRandom(),
   userId: uuid("user_id")
     .notNull()
     .references(() => profiles.id, { onDelete: "cascade" }),
-  name: text("name").notNull(),
-  brand: text("brand"),
-  category: text("category").notNull().default("shoes"),
-  totalDistanceMeters: doublePrecision("total_distance_meters").notNull().default(0),
-  maxDistanceMeters: doublePrecision("max_distance_meters").notNull().default(600000),
-  isDefault: boolean("is_default").notNull().default(false),
-  isRetired: boolean("is_retired").notNull().default(false),
-  notes: text("notes"),
+  status: text("status").notNull().default("completed"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
 export const readinessCheckins = pgTable(
@@ -359,7 +425,7 @@ export const readinessCheckins = pgTable(
     userId: uuid("user_id")
       .notNull()
       .references(() => profiles.id, { onDelete: "cascade" }),
-    checkinDate: text("checkin_date").notNull(),
+    checkinDate: date("checkin_date").notNull(),
     sleepHours: numeric("sleep_hours", { precision: 4, scale: 2 }),
     restingHeartRate: integer("resting_heart_rate"),
     mood: integer("mood"),
@@ -370,7 +436,10 @@ export const readinessCheckins = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [uniqueIndex("readiness_user_date_uniq").on(t.userId, t.checkinDate)]
+  (t) => [
+    uniqueIndex("readiness_user_date_uniq").on(t.userId, t.checkinDate),
+    index("idx_readiness_user_date").on(t.userId, t.checkinDate),
+  ]
 );
 
 export const healthMetricsDaily = pgTable(
@@ -380,7 +449,7 @@ export const healthMetricsDaily = pgTable(
     userId: uuid("user_id")
       .notNull()
       .references(() => profiles.id, { onDelete: "cascade" }),
-    metricDate: text("metric_date").notNull(),
+    metricDate: date("metric_date").notNull(),
     steps: integer("steps"),
     distanceMeters: doublePrecision("distance_meters"),
     activeCalories: integer("active_calories"),
@@ -394,27 +463,107 @@ export const healthMetricsDaily = pgTable(
     rawMeta: jsonb("raw_meta").$type<Record<string, unknown>>().notNull().default({}),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [uniqueIndex("health_metrics_user_date_uniq").on(t.userId, t.metricDate)]
+  (t) => [
+    uniqueIndex("health_metrics_user_date_uniq").on(t.userId, t.metricDate),
+    index("idx_health_metrics_user_date").on(t.userId, t.metricDate),
+  ]
 );
 
-export const liveBeacons = pgTable("live_beacons", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  userId: uuid("user_id")
-    .notNull()
-    .references(() => profiles.id, { onDelete: "cascade" }),
-  token: text("token").notNull().unique(),
-  sessionId: text("session_id").notNull(),
-  sportType: sportTypeEnum("sport_type").notNull(),
-  title: text("title").notNull().default("Live Activity"),
-  isActive: boolean("is_active").notNull().default(true),
-  lastLat: doublePrecision("last_lat"),
-  lastLng: doublePrecision("last_lng"),
-  lastDistanceMeters: doublePrecision("last_distance_meters").notNull().default(0),
-  lastElapsedSec: integer("last_elapsed_sec").notNull().default(0),
-  lastPaceSecPerKm: doublePrecision("last_pace_sec_per_km"),
-  lastHeartRate: integer("last_heart_rate"),
-  trailCoords: jsonb("trail_coords").$type<Array<[number, number]>>().notNull().default([]),
-  lastUpdatedAt: timestamp("last_updated_at", { withTimezone: true }).notNull().defaultNow(),
-  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+export const liveBeacons = pgTable(
+  "live_beacons",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => profiles.id, { onDelete: "cascade" }),
+    token: text("token").notNull().unique(),
+    sessionId: text("session_id").notNull(),
+    sportType: sportTypeEnum("sport_type").notNull(),
+    title: text("title").notNull().default("Live Activity"),
+    isActive: boolean("is_active").notNull().default(true),
+    lastLat: doublePrecision("last_lat"),
+    lastLng: doublePrecision("last_lng"),
+    lastDistanceMeters: doublePrecision("last_distance_meters").notNull().default(0),
+    lastElapsedSec: integer("last_elapsed_sec").notNull().default(0),
+    lastPaceSecPerKm: doublePrecision("last_pace_sec_per_km"),
+    lastHeartRate: integer("last_heart_rate"),
+    trailCoords: jsonb("trail_coords").$type<Array<[number, number]>>().notNull().default([]),
+    lastUpdatedAt: timestamp("last_updated_at", { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("idx_live_beacons_user_session_uniq").on(t.userId, t.sessionId),
+    index("idx_live_beacons_token").on(t.token),
+    index("idx_live_beacons_user").on(t.userId, t.isActive),
+  ]
+);
+
+// Tables added in migration 0003
+export const savedRoutes = pgTable(
+  "saved_routes",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => profiles.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    description: text("description"),
+    sportType: sportTypeEnum("sport_type").notNull().default("running"),
+    source: text("source").notNull().default("drawn"),
+    distanceMeters: doublePrecision("distance_meters").notNull().default(0),
+    estimatedDurationSec: integer("estimated_duration_sec").notNull().default(0),
+    waypoints: jsonb("waypoints")
+      .$type<Array<{ lat: number; lng: number; label?: string }>>()
+      .notNull()
+      .default([]),
+    geometry: jsonb("geometry").$type<Array<[number, number]>>().notNull().default([]),
+    summaryPolyline: text("summary_polyline"),
+    turnNotes: jsonb("turn_notes")
+      .$type<Array<{ instruction: string; distanceMeters: number }>>()
+      .notNull()
+      .default([]),
+    isPublic: boolean("is_public").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("idx_saved_routes_user").on(t.userId, t.createdAt),
+    index("idx_saved_routes_public").on(t.isPublic, t.createdAt),
+  ]
+);
+
+export const userGoals = pgTable(
+  "user_goals",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => profiles.id, { onDelete: "cascade" }),
+    title: text("title").notNull(),
+    sportType: sportTypeEnum("sport_type"),
+    goalType: text("goal_type").notNull(),
+    period: text("period").notNull(),
+    targetValue: doublePrecision("target_value").notNull(),
+    unit: text("unit").notNull(),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("idx_user_goals_user").on(t.userId, t.isActive)]
+);
+
+export const emergencyContacts = pgTable(
+  "emergency_contacts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => profiles.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    phone: text("phone").notNull(),
+    relationship: text("relationship"),
+    isPrimary: boolean("is_primary").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("idx_emergency_contacts_user").on(t.userId)]
+);

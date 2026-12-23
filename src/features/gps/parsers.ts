@@ -20,10 +20,37 @@ function detectSportType(raw: string | null | undefined): SportType {
   return "running";
 }
 
+function decodeXmlEntities(value: string): string {
+  return value.replace(
+    /&(#x[0-9a-f]+|#[0-9]+|lt|gt|quot|apos|amp);/gi,
+    (full, entity: string) => {
+      const lower = entity.toLowerCase();
+      if (lower === "lt") return "<";
+      if (lower === "gt") return ">";
+      if (lower === "quot") return '"';
+      if (lower === "apos") return "'";
+      if (lower === "amp") return "&";
+      if (lower.startsWith("#x")) {
+        const code = Number.parseInt(lower.slice(2), 16);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : full;
+      }
+      if (lower.startsWith("#")) {
+        const code = Number.parseInt(lower.slice(1), 10);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : full;
+      }
+      return full;
+    }
+  );
+}
+
 function extractTag(block: string, tag: string): string | null {
-  const regex = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, "i");
+  const regex = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, "i");
   const match = block.match(regex);
-  return match ? match[1].trim() : null;
+  return match ? decodeXmlEntities(match[1].trim()) : null;
 }
 
 function escapeXml(value: string): string {
@@ -39,15 +66,20 @@ function escapeXml(value: string): string {
  * Parses a GPX 1.1 XML string (works cleanly in both Node.js Route Handlers and browsers).
  */
 export function parseGpx(xml: string, fallbackSessionId = "gpx-import"): ParsedRouteImport {
-  if (!xml.includes("<gpx") || !xml.includes("<trkpt")) {
+  if (!/<\s*gpx\b/i.test(xml) || !/<\s*trkpt\b/i.test(xml)) {
     throw new Error("Invalid GPX file: missing <gpx> or <trkpt> elements.");
   }
 
-  const name = extractTag(xml, "name") || "Imported GPX Activity";
-  const typeRaw = extractTag(xml, "type");
+  const trkBlock = extractTag(xml, "trk") ?? "";
+  const metadataBlock = extractTag(xml, "metadata") ?? "";
+  const name =
+    (trkBlock ? extractTag(trkBlock, "name") : null) ||
+    (metadataBlock ? extractTag(metadataBlock, "name") : null) ||
+    "Imported GPX Activity";
+  const typeRaw = (trkBlock ? extractTag(trkBlock, "type") : null) || extractTag(xml, "type");
   const sportType = detectSportType(typeRaw);
 
-  const trksegRegex = /<trkseg[^>]*>([\s\S]*?)<\/trkseg>/gi;
+  const trksegRegex = /<trkseg(?:\s[^>]*)?>([\s\S]*?)<\/trkseg>/gi;
   const segments: string[] = [];
   let segMatch: RegExpExecArray | null;
   while ((segMatch = trksegRegex.exec(xml)) !== null) {
@@ -66,7 +98,6 @@ export function parseGpx(xml: string, fallbackSessionId = "gpx-import"): ParsedR
     accuracyM: number | null;
     segmentIndex: number;
   } | null = null;
-  const baseTimeMs = Date.now();
 
   segments.forEach((segXml, segmentIndex) => {
     const trkptRegex = /<trkpt\s+([^>]*?)(?:\/>|>([\s\S]*?)<\/trkpt>)/gi;
@@ -74,8 +105,8 @@ export function parseGpx(xml: string, fallbackSessionId = "gpx-import"): ParsedR
     while ((match = trkptRegex.exec(segXml)) !== null) {
       const attrs = match[1];
       const body = match[2] ?? "";
-      const latMatch = attrs.match(/lat=["']([^"']+)["']/i);
-      const lonMatch = attrs.match(/lon=["']([^"']+)["']/i);
+      const latMatch = attrs.match(/\blat=["']([^"']+)["']/i);
+      const lonMatch = attrs.match(/\blon=["']([^"']+)["']/i);
       if (!latMatch || !lonMatch) continue;
 
       const lat = Number.parseFloat(latMatch[1]);
@@ -84,14 +115,18 @@ export function parseGpx(xml: string, fallbackSessionId = "gpx-import"): ParsedR
 
       const eleStr = extractTag(body, "ele");
       const timeStr = extractTag(body, "time");
-      const hrMatch = body.match(/<(?:gpxtpx:hr|hr)[^>]*>(\d+)<\/(?:gpxtpx:hr|hr)>/i);
-      const cadMatch = body.match(/<(?:gpxtpx:cad|cad)[^>]*>(\d+)<\/(?:gpxtpx:cad|cad)>/i);
+      const hrMatch = body.match(/<(?:[a-z0-9_]+:)?hr(?:\s[^>]*)?>\s*([0-9]+(?:\.[0-9]+)?)\s*<\/(?:[a-z0-9_]+:)?hr>/i);
+      const cadMatch = body.match(/<(?:[a-z0-9_]+:)?cad(?:\s[^>]*)?>\s*([0-9]+(?:\.[0-9]+)?)\s*<\/(?:[a-z0-9_]+:)?cad>/i);
 
-      const parsedTime = timeStr ? Date.parse(timeStr) : NaN;
-      const timestampMs = Number.isFinite(parsedTime) ? parsedTime : baseTimeMs + seq * 1000;
+      // Do not fabricate timestamps when GPX <time> is absent
+      const timestampMs = timeStr ? Date.parse(timeStr) : NaN;
+      if (!Number.isFinite(timestampMs)) continue;
+
       const altitudeM = eleStr !== null && Number.isFinite(Number(eleStr)) ? Number(eleStr) : null;
-      const heartRate = hrMatch ? Number.parseInt(hrMatch[1], 10) : null;
-      const cadence = cadMatch ? Number.parseInt(cadMatch[1], 10) : null;
+      const hrVal = hrMatch ? Math.round(Number.parseFloat(hrMatch[1])) : NaN;
+      const heartRate = Number.isFinite(hrVal) && hrVal >= 30 && hrVal <= 240 ? hrVal : null;
+      const cadVal = cadMatch ? Math.round(Number.parseFloat(cadMatch[1])) : NaN;
+      const cadence = Number.isFinite(cadVal) && cadVal >= 0 && cadVal <= 300 ? cadVal : null;
 
       const decision = evaluateGpsPoint(
         { lat, lng, timestampMs, accuracyM: null, segmentIndex },
@@ -129,13 +164,14 @@ export function parseGpx(xml: string, fallbackSessionId = "gpx-import"): ParsedR
   });
 
   if (points.length === 0) {
-    throw new Error("GPX file contained no valid track points.");
+    throw new Error("GPX file contained no valid timestamped track points.");
   }
 
+  const firstAccepted = points.find((p) => !p.isFilteredOut) ?? points[0];
   return {
     title: name.slice(0, 140),
     sportType,
-    startedAt: points[0].recordedAt,
+    startedAt: firstAccepted.recordedAt,
     source: "gpx_import",
     points,
   };
@@ -145,17 +181,28 @@ export function parseGpx(xml: string, fallbackSessionId = "gpx-import"): ParsedR
  * Parses a Garmin TCX XML string into normalized GPS points.
  */
 export function parseTcx(xml: string, fallbackSessionId = "tcx-import"): ParsedRouteImport {
-  if (!xml.includes("TrainingCenterDatabase") || !xml.includes("<Trackpoint")) {
+  if (!/TrainingCenterDatabase/i.test(xml) || !/<\s*Trackpoint\b/i.test(xml)) {
     throw new Error("Invalid TCX file: missing TrainingCenterDatabase or Trackpoint elements.");
   }
 
-  const sportMatch = xml.match(/<Activity\s+Sport=["']([^"']+)["']/i);
+  const sportMatch = xml.match(/<Activity\s+[^>]*Sport=["']([^"']+)["']/i);
   const sportType = detectSportType(sportMatch?.[1]);
   const idStr = extractTag(xml, "Id");
 
-  const tpRegex = /<Trackpoint[^>]*>([\s\S]*?)<\/Trackpoint>/gi;
+  const trackRegex = /<Track(?:\s[^>]*)?>([\s\S]*?)<\/Track>/gi;
+  const tracks: string[] = [];
+  let trackMatch: RegExpExecArray | null;
+  while ((trackMatch = trackRegex.exec(xml)) !== null) {
+    tracks.push(trackMatch[1]);
+  }
+  if (tracks.length === 0) {
+    tracks.push(xml);
+  }
+
+  const tpRegex = /<Trackpoint(?:\s[^>]*)?>([\s\S]*?)<\/Trackpoint>/gi;
   const points: GpsPoint[] = [];
   let seq = 0;
+  let segmentIndex = 0;
   let prevAccepted: {
     lat: number;
     lng: number;
@@ -164,72 +211,82 @@ export function parseTcx(xml: string, fallbackSessionId = "tcx-import"): ParsedR
     segmentIndex: number;
   } | null = null;
 
-  let match: RegExpExecArray | null;
-  while ((match = tpRegex.exec(xml)) !== null) {
-    const body = match[1];
-    const latStr = extractTag(body, "LatitudeDegrees");
-    const lngStr = extractTag(body, "LongitudeDegrees");
-    if (!latStr || !lngStr) continue;
+  for (const trackXml of tracks) {
+    const startCount = points.length;
+    tpRegex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = tpRegex.exec(trackXml)) !== null) {
+      const body = match[1];
+      const latStr = extractTag(body, "LatitudeDegrees");
+      const lngStr = extractTag(body, "LongitudeDegrees");
+      if (!latStr || !lngStr) continue;
 
-    const lat = Number.parseFloat(latStr);
-    const lng = Number.parseFloat(lngStr);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      const lat = Number.parseFloat(latStr);
+      const lng = Number.parseFloat(lngStr);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
 
-    const timeStr = extractTag(body, "Time");
-    const altStr = extractTag(body, "AltitudeMeters");
-    const hrBlock = extractTag(body, "HeartRateBpm");
-    const hrStr = hrBlock ? extractTag(hrBlock, "Value") : null;
-    const cadStr = extractTag(body, "Cadence");
+      const timeStr = extractTag(body, "Time");
+      const altStr = extractTag(body, "AltitudeMeters");
+      const hrBlock = extractTag(body, "HeartRateBpm");
+      const hrStr = hrBlock ? extractTag(hrBlock, "Value") : null;
+      const cadStr = extractTag(body, "Cadence");
 
-    const parsedTime = timeStr ? Date.parse(timeStr) : NaN;
-    if (!Number.isFinite(parsedTime)) continue;
+      const parsedTime = timeStr ? Date.parse(timeStr) : NaN;
+      if (!Number.isFinite(parsedTime)) continue;
 
-    const altitudeM = altStr !== null && Number.isFinite(Number(altStr)) ? Number(altStr) : null;
-    const heartRate = hrStr !== null && Number.isFinite(Number(hrStr)) ? Number.parseInt(hrStr, 10) : null;
-    const cadence = cadStr !== null && Number.isFinite(Number(cadStr)) ? Number.parseInt(cadStr, 10) : null;
+      const altitudeM = altStr !== null && Number.isFinite(Number(altStr)) ? Number(altStr) : null;
+      const hrVal = hrStr !== null && Number.isFinite(Number(hrStr)) ? Math.round(Number(hrStr)) : NaN;
+      const heartRate = Number.isFinite(hrVal) && hrVal >= 30 && hrVal <= 240 ? hrVal : null;
+      const cadVal = cadStr !== null && Number.isFinite(Number(cadStr)) ? Math.round(Number(cadStr)) : NaN;
+      const cadence = Number.isFinite(cadVal) && cadVal >= 0 && cadVal <= 300 ? cadVal : null;
 
-    const decision = evaluateGpsPoint(
-      { lat, lng, timestampMs: parsedTime, accuracyM: null, segmentIndex: 0 },
-      prevAccepted,
-      sportType,
-      { minDisplacementMeters: 0.5 }
-    );
+      const decision = evaluateGpsPoint(
+        { lat, lng, timestampMs: parsedTime, accuracyM: null, segmentIndex },
+        prevAccepted,
+        sportType,
+        { minDisplacementMeters: 0.5 }
+      );
 
-    points.push({
-      clientPointId: `${fallbackSessionId}-pt-${seq}`,
-      sessionId: fallbackSessionId,
-      seq,
-      segmentIndex: 0,
-      recordedAt: new Date(parsedTime).toISOString(),
-      timestampMs: parsedTime,
-      lat,
-      lng,
-      altitudeM,
-      accuracyM: null,
-      altitudeAccuracyM: null,
-      speedMps: decision.impliedSpeedMps,
-      headingDeg: null,
-      heartRate,
-      cadence,
-      isFilteredOut: !decision.accepted,
-      filterReason: decision.reason,
-    });
+      points.push({
+        clientPointId: `${fallbackSessionId}-pt-${seq}`,
+        sessionId: fallbackSessionId,
+        seq,
+        segmentIndex,
+        recordedAt: new Date(parsedTime).toISOString(),
+        timestampMs: parsedTime,
+        lat,
+        lng,
+        altitudeM,
+        accuracyM: null,
+        altitudeAccuracyM: null,
+        speedMps: decision.impliedSpeedMps,
+        headingDeg: null,
+        heartRate,
+        cadence,
+        isFilteredOut: !decision.accepted,
+        filterReason: decision.reason,
+      });
 
-    if (decision.accepted) {
-      prevAccepted = { lat, lng, timestampMs: parsedTime, accuracyM: null, segmentIndex: 0 };
+      if (decision.accepted) {
+        prevAccepted = { lat, lng, timestampMs: parsedTime, accuracyM: null, segmentIndex };
+      }
+      seq += 1;
     }
-    seq += 1;
+    if (points.length > startCount) {
+      segmentIndex += 1;
+    }
   }
 
   if (points.length === 0) {
     throw new Error("TCX file contained no valid GPS track points.");
   }
 
+  const firstAccepted = points.find((p) => !p.isFilteredOut) ?? points[0];
   const label = sportType.charAt(0).toUpperCase() + sportType.slice(1);
   return {
     title: idStr ? `Imported ${label} (${idStr.slice(0, 10)})` : `Imported ${label}`,
     sportType,
-    startedAt: points[0].recordedAt,
+    startedAt: firstAccepted.recordedAt,
     source: "tcx_import",
     points,
   };

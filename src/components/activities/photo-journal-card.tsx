@@ -32,6 +32,20 @@ export function PhotoJournalCard({
   const [uploading, setUploading] = React.useState(false);
   const [activePhoto, setActivePhoto] = React.useState<JournalPhotoPin | null>(null);
 
+  React.useEffect(() => {
+    if (!activePhoto) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setActivePhoto(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [activePhoto]);
+
   const acceptedPoints = React.useMemo(
     () => points.filter((p) => !p.isFilteredOut).sort((a, b) => a.seq - b.seq),
     [points]
@@ -91,18 +105,22 @@ export function PhotoJournalCard({
 
   const handleDelete = async (photoId: string) => {
     if (!window.confirm("Remove this photo pin from your workout?")) return;
-    const res = await fetch(
-      `/api/activities/${activityId}/media?photoId=${encodeURIComponent(photoId)}`,
-      { method: "DELETE" }
-    );
-    if (!res.ok) {
-      toast.error("Could not delete photo.");
-      return;
+    try {
+      const res = await fetch(
+        `/api/activities/${activityId}/media?photoId=${encodeURIComponent(photoId)}`,
+        { method: "DELETE" }
+      );
+      if (!res.ok) {
+        toast.error("Could not delete photo.");
+        return;
+      }
+      const data = await res.json();
+      onPhotosChange(data.photos);
+      setActivePhoto(null);
+      toast.info("Photo removed.");
+    } catch {
+      toast.error("Network error while deleting photo.");
     }
-    const data = await res.json();
-    onPhotosChange(data.photos);
-    setActivePhoto(null);
-    toast.info("Photo removed.");
   };
 
   return (
@@ -188,6 +206,7 @@ export function PhotoJournalCard({
                 <img
                   src={photo.url}
                   alt={photo.caption || "Route journal photo"}
+                  crossOrigin="anonymous"
                   className="aspect-square w-full object-cover"
                 />
                 <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/50 to-transparent p-2">
@@ -222,6 +241,7 @@ export function PhotoJournalCard({
               <img
                 src={activePhoto.url}
                 alt={activePhoto.caption || "Route photo"}
+                crossOrigin="anonymous"
                 className="max-h-[65vh] w-full object-contain bg-black"
               />
               <Button
@@ -257,7 +277,7 @@ export function PhotoJournalCard({
                 )}
               </div>
               <div className="flex flex-wrap gap-2">
-                {activePhoto.paceSecPerKm && (
+                {activePhoto.paceSecPerKm != null && activePhoto.paceSecPerKm > 0 && (
                   <Badge variant="accent">
                     Pace {formatPace(activePhoto.paceSecPerKm, unit)}/{unit}
                   </Badge>

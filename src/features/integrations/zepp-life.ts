@@ -22,6 +22,39 @@ export interface ZeppDailyHealthRecord {
   hrSampleCount?: number;
 }
 
+/**
+ * RFC-4180 compliant single CSV line parser handling quoted fields and escaped quotes.
+ */
+function parseCsvRow(line: string): string[] {
+  const fields: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          cur += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      fields.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  fields.push(cur.trim());
+  return fields;
+}
+
 function splitCsvLines(raw: string): string[] {
   return raw
     .replace(/^\uFEFF/, "") // Strip UTF-8 BOM from Zepp Life exports
@@ -30,23 +63,56 @@ function splitCsvLines(raw: string): string[] {
     .filter(Boolean);
 }
 
+function isValidCalendarDate(y: number, m: number, d: number): boolean {
+  if (y < 1970 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
 function normalizeDate(value: string): string | null {
-  const match = value.match(/(\d{4})-(\d{2})-(\d{2})/);
-  if (match) return `${match[1]}-${match[2]}-${match[3]}`;
+  const trimmed = value.trim();
+  const ymd = trimmed.match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (ymd) {
+    const y = Number(ymd[1]);
+    const m = Number(ymd[2]);
+    const d = Number(ymd[3]);
+    if (!isValidCalendarDate(y, m, d)) return null;
+    return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  }
+  // Support Unix epoch seconds or milliseconds
+  if (/^\d{10}(\d{3})?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    const ms = trimmed.length === 10 ? num * 1000 : num;
+    const dt = new Date(ms);
+    if (!Number.isNaN(dt.getTime()) && dt.getUTCFullYear() >= 2000 && dt.getUTCFullYear() <= 2100) {
+      return dt.toISOString().slice(0, 10);
+    }
+  }
   return null;
+}
+
+function parseNumericCell(value: string | undefined, isFloat = false): number | undefined {
+  if (!value) return undefined;
+  const cleaned = value.replace(/,/g, "").trim();
+  const n = isFloat ? Number.parseFloat(cleaned) : Number.parseInt(cleaned, 10);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
 }
 
 export function detectZeppCsvType(
   headers: string[]
 ): "heartrate" | "activity" | "sleep" | "unknown" {
   const h = headers.map((s) => s.toLowerCase().trim());
-  if (h.some((c) => c.includes("heartrate") || c.includes("heart_rate") || c === "hr")) {
+  if (h.some((c) => c.includes("heartrate") || c.includes("heart_rate") || c === "hr" || c === "bpm")) {
     return "heartrate";
   }
-  if (h.some((c) => c.includes("deepsleeptime") || c.includes("shallowsleeptime"))) {
+  if (h.some((c) => c.includes("deepsleeptime") || c.includes("deep_sleep") || c.includes("shallowsleeptime") || c.includes("shallow_sleep"))) {
     return "sleep";
   }
-  if (h.some((c) => c === "steps") && h.some((c) => c.includes("distance") || c.includes("calories"))) {
+  if (h.some((c) => c === "steps" || c === "step") && h.some((c) => c.includes("distance") || c.includes("calories") || c.includes("calorie"))) {
     return "activity";
   }
   return "unknown";
@@ -61,7 +127,7 @@ export function parseZeppLifeCsv(csvText: string): {
     throw new Error("CSV file is empty or missing data rows.");
   }
 
-  const headers = lines[0].split(",").map((h) => h.trim().replace(/^"|"$/g, ""));
+  const headers = parseCsvRow(lines[0]);
   const type = detectZeppCsvType(headers);
   if (type === "unknown") {
     throw new Error(
@@ -69,79 +135,139 @@ export function parseZeppLifeCsv(csvText: string): {
     );
   }
 
-  const colIndex = (candidates: string[]) =>
-    headers.findIndex((h) => candidates.some((c) => h.toLowerCase() === c.toLowerCase()));
+  const normalizedHeaders = headers.map((h) => h.toLowerCase().trim());
+  const colIndex = (candidates: string[], fallbackSubstrings: string[] = []) => {
+    for (const c of candidates) {
+      const idx = normalizedHeaders.indexOf(c.toLowerCase());
+      if (idx !== -1) return idx;
+    }
+    for (const sub of fallbackSubstrings) {
+      const idx = normalizedHeaders.findIndex((h) => h.includes(sub.toLowerCase()));
+      if (idx !== -1) return idx;
+    }
+    return -1;
+  };
 
   const recordsMap = new Map<string, ZeppDailyHealthRecord>();
 
   if (type === "activity") {
-    const dateIdx = colIndex(["date", "day", "timestamp"]);
-    const stepsIdx = colIndex(["steps", "step"]);
-    const distIdx = colIndex(["distance", "totaldistance"]);
-    const calIdx = colIndex(["calories", "calorie"]);
+    const dateIdx = colIndex(["date", "day", "timestamp", "time"], ["date"]);
+    const stepsIdx = colIndex(["steps", "step"], ["step"]);
+    const distIdx = colIndex(["distance", "totaldistance", "total_distance", "rundistance"], ["distance"]);
+    const calIdx = colIndex(["calories", "calorie", "activecalories", "active_calories"], ["calor"]);
+
+    if (dateIdx === -1) {
+      throw new Error("ACTIVITY CSV is missing a date column.");
+    }
 
     for (let i = 1; i < lines.length; i++) {
-      const cols = lines[i].split(",").map((c) => c.trim().replace(/^"|"$/g, ""));
+      const cols = parseCsvRow(lines[i]);
       const date = normalizeDate(cols[dateIdx] ?? "");
       if (!date) continue;
 
-      const steps = Number.parseInt(cols[stepsIdx] ?? "", 10);
-      const dist = Number.parseFloat(cols[distIdx] ?? "");
-      const cal = Number.parseInt(cols[calIdx] ?? "", 10);
+      const steps = stepsIdx !== -1 ? parseNumericCell(cols[stepsIdx]) : undefined;
+      const dist = distIdx !== -1 ? parseNumericCell(cols[distIdx], true) : undefined;
+      const cal = calIdx !== -1 ? parseNumericCell(cols[calIdx]) : undefined;
 
+      const existing = recordsMap.get(date);
       recordsMap.set(date, {
         metricDate: date,
-        steps: Number.isFinite(steps) && steps >= 0 ? steps : undefined,
-        distanceMeters: Number.isFinite(dist) && dist >= 0 ? dist : undefined,
-        activeCalories: Number.isFinite(cal) && cal >= 0 ? cal : undefined,
+        steps:
+          steps !== undefined
+            ? (existing?.steps ?? 0) + steps
+            : existing?.steps,
+        distanceMeters:
+          dist !== undefined
+            ? (existing?.distanceMeters ?? 0) + dist
+            : existing?.distanceMeters,
+        activeCalories:
+          cal !== undefined
+            ? (existing?.activeCalories ?? 0) + cal
+            : existing?.activeCalories,
       });
     }
   } else if (type === "sleep") {
-    const dateIdx = colIndex(["date", "day", "stop"]);
-    const deepIdx = colIndex(["deepSleepTime", "deep_sleep_time", "deep"]);
-    const lightIdx = colIndex(["shallowSleepTime", "shallow_sleep_time", "light"]);
-    const wakeIdx = colIndex(["wakeTime", "wake_time", "awake"]);
+    const dateIdx = colIndex(["date", "day", "stop", "timestamp"], ["date"]);
+    const deepIdx = colIndex(
+      ["deepsleeptime", "deep_sleep_time", "deep_sleep_min", "deep"],
+      ["deepsleep", "deep_sleep"]
+    );
+    const lightIdx = colIndex(
+      ["shallowsleeptime", "shallow_sleep_time", "light_sleep_min", "light"],
+      ["shallowsleep", "shallow_sleep", "lightsleep", "light_sleep"]
+    );
+    const wakeIdx = colIndex(
+      ["waketime", "wake_time", "awake_min", "awake"],
+      ["waketime", "wake_time", "awake"]
+    );
+
+    if (dateIdx === -1) {
+      throw new Error("SLEEP CSV is missing a date column.");
+    }
 
     for (let i = 1; i < lines.length; i++) {
-      const cols = lines[i].split(",").map((c) => c.trim().replace(/^"|"$/g, ""));
+      const cols = parseCsvRow(lines[i]);
       const date = normalizeDate(cols[dateIdx] ?? "");
       if (!date) continue;
 
-      const deep = Number.parseInt(cols[deepIdx] ?? "", 10);
-      const light = Number.parseInt(cols[lightIdx] ?? "", 10);
-      const wake = Number.parseInt(cols[wakeIdx] ?? "", 10);
+      const deep = deepIdx !== -1 ? parseNumericCell(cols[deepIdx]) : undefined;
+      const light = lightIdx !== -1 ? parseNumericCell(cols[lightIdx]) : undefined;
+      const wake = wakeIdx !== -1 ? parseNumericCell(cols[wakeIdx]) : undefined;
 
+      const existing = recordsMap.get(date);
       recordsMap.set(date, {
         metricDate: date,
-        deepSleepMin: Number.isFinite(deep) && deep >= 0 ? deep : undefined,
-        lightSleepMin: Number.isFinite(light) && light >= 0 ? light : undefined,
-        awakeMin: Number.isFinite(wake) && wake >= 0 ? wake : undefined,
+        deepSleepMin:
+          deep !== undefined
+            ? (existing?.deepSleepMin ?? 0) + deep
+            : existing?.deepSleepMin,
+        lightSleepMin:
+          light !== undefined
+            ? (existing?.lightSleepMin ?? 0) + light
+            : existing?.lightSleepMin,
+        awakeMin:
+          wake !== undefined
+            ? (existing?.awakeMin ?? 0) + wake
+            : existing?.awakeMin,
       });
     }
   } else if (type === "heartrate") {
-    const dateIdx = colIndex(["date", "timestamp", "time"]);
-    const hrIdx = colIndex(["heartRate", "heart_rate", "hr", "bpm"]);
-    const accum = new Map<string, number[]>();
+    const dateIdx = colIndex(["date", "timestamp", "time"], ["date", "time"]);
+    const hrIdx = colIndex(
+      ["heartrate", "heart_rate", "hr", "bpm", "avg_heart_rate", "heartratebpm"],
+      ["heartrate", "heart_rate", "bpm"]
+    );
 
-    for (let i = 1; i < lines.length; i++) {
-      const cols = lines[i].split(",").map((c) => c.trim().replace(/^"|"$/g, ""));
-      const date = normalizeDate(cols[dateIdx] ?? "");
-      const bpm = Number.parseInt(cols[hrIdx] ?? "", 10);
-      if (!date || !Number.isFinite(bpm) || bpm < 30 || bpm > 240) continue;
-
-      const arr = accum.get(date) ?? [];
-      arr.push(bpm);
-      accum.set(date, arr);
+    if (dateIdx === -1 || hrIdx === -1) {
+      throw new Error("HEARTRATE CSV is missing required date or heartRate columns.");
     }
 
-    for (const [date, values] of accum.entries()) {
-      const avg = Math.round(values.reduce((s, v) => s + v, 0) / values.length);
+    const accum = new Map<string, { sum: number; count: number; min: number; max: number }>();
+
+    for (let i = 1; i < lines.length; i++) {
+      const cols = parseCsvRow(lines[i]);
+      const date = normalizeDate(cols[dateIdx] ?? "");
+      const bpm = parseNumericCell(cols[hrIdx]);
+      if (!date || bpm === undefined || bpm < 30 || bpm > 240) continue;
+
+      const cur = accum.get(date);
+      if (!cur) {
+        accum.set(date, { sum: bpm, count: 1, min: bpm, max: bpm });
+      } else {
+        cur.sum += bpm;
+        cur.count += 1;
+        if (bpm < cur.min) cur.min = bpm;
+        if (bpm > cur.max) cur.max = bpm;
+      }
+    }
+
+    for (const [date, stats] of accum.entries()) {
       recordsMap.set(date, {
         metricDate: date,
-        avgHeartRate: avg,
-        minHeartRate: Math.min(...values),
-        maxHeartRate: Math.max(...values),
-        hrSampleCount: values.length,
+        avgHeartRate: Math.round(stats.sum / stats.count),
+        minHeartRate: stats.min,
+        maxHeartRate: stats.max,
+        hrSampleCount: stats.count,
       });
     }
   }

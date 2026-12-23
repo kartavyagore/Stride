@@ -5,6 +5,9 @@ import { extractDiaryTags, inferDiaryMood } from "@/features/journal/patterns";
 import { getAuthenticatedUser } from "@/lib/supabase/server";
 import type { VoiceDiaryNote } from "@/types/domain";
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_CAS_RETRIES = 4;
+
 const addNoteSchema = z.object({
   transcript: z.string().trim().min(1, "Say or type a short note.").max(1000),
   mood: z.enum(["great", "good", "okay", "tired", "sore"]).nullable().optional(),
@@ -21,7 +24,7 @@ export async function POST(
   }
 
   const { id } = await context.params;
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+  if (!UUID_RE.test(id)) {
     return NextResponse.json({ error: "Invalid activity ID." }, { status: 400 });
   }
 
@@ -29,17 +32,6 @@ export async function POST(
   const parsed = addNoteSchema.safeParse(json);
   if (!parsed.success) {
     return NextResponse.json({ error: "Invalid voice note payload." }, { status: 400 });
-  }
-
-  const { data: activity, error: actErr } = await supabase
-    .from("activities")
-    .select("id, ai_debrief")
-    .eq("id", id)
-    .eq("user_id", user.id)
-    .maybeSingle();
-
-  if (actErr || !activity) {
-    return NextResponse.json({ error: "Activity not found." }, { status: 404 });
   }
 
   const note: VoiceDiaryNote = {
@@ -51,28 +43,55 @@ export async function POST(
     createdAt: new Date().toISOString(),
   };
 
-  const existingDebrief = (activity.ai_debrief as Record<string, unknown> | null) ?? {};
-  const existingNotes = Array.isArray(existingDebrief.voiceNotes)
-    ? (existingDebrief.voiceNotes as VoiceDiaryNote[])
-    : [];
-  const nextNotes = [note, ...existingNotes];
+  // Optimistic CAS retry loop on updated_at to prevent concurrent media/journal overwrites
+  for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
+    const { data: activity, error: actErr } = await supabase
+      .from("activities")
+      .select("id, ai_debrief, updated_at")
+      .eq("id", id)
+      .eq("user_id", user.id)
+      .maybeSingle();
 
-  const { error: saveErr } = await supabase
-    .from("activities")
-    .update({
-      ai_debrief: {
-        ...existingDebrief,
-        voiceNotes: nextNotes,
-      },
-    })
-    .eq("id", id)
-    .eq("user_id", user.id);
+    if (actErr) {
+      return NextResponse.json({ error: actErr.message }, { status: 500 });
+    }
+    if (!activity) {
+      return NextResponse.json({ error: "Activity not found." }, { status: 404 });
+    }
 
-  if (saveErr) {
-    return NextResponse.json({ error: saveErr.message }, { status: 500 });
+    const existingDebrief = (activity.ai_debrief as Record<string, unknown> | null) ?? {};
+    const existingNotes = Array.isArray(existingDebrief.voiceNotes)
+      ? (existingDebrief.voiceNotes as VoiceDiaryNote[])
+      : [];
+    const nextNotes = [note, ...existingNotes];
+
+    const { data: saved, error: saveErr } = await supabase
+      .from("activities")
+      .update({
+        ai_debrief: {
+          ...existingDebrief,
+          voiceNotes: nextNotes,
+        },
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", id)
+      .eq("user_id", user.id)
+      .eq("updated_at", activity.updated_at)
+      .select("id")
+      .maybeSingle();
+
+    if (saveErr) {
+      return NextResponse.json({ error: saveErr.message }, { status: 500 });
+    }
+    if (saved) {
+      return NextResponse.json({ ok: true, note, notes: nextNotes });
+    }
   }
 
-  return NextResponse.json({ ok: true, note, notes: nextNotes });
+  return NextResponse.json(
+    { error: "Concurrent update conflict. Please retry saving the voice note." },
+    { status: 409 }
+  );
 }
 
 export async function DELETE(
@@ -85,39 +104,66 @@ export async function DELETE(
   }
 
   const { id } = await context.params;
+  if (!UUID_RE.test(id)) {
+    return NextResponse.json({ error: "Invalid activity ID." }, { status: 400 });
+  }
+
   const { searchParams } = new URL(request.url);
   const noteId = searchParams.get("noteId");
   if (!noteId) {
     return NextResponse.json({ error: "noteId is required." }, { status: 400 });
   }
 
-  const { data: activity } = await supabase
-    .from("activities")
-    .select("id, ai_debrief")
-    .eq("id", id)
-    .eq("user_id", user.id)
-    .maybeSingle();
+  for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
+    const { data: activity, error: readErr } = await supabase
+      .from("activities")
+      .select("id, ai_debrief, updated_at")
+      .eq("id", id)
+      .eq("user_id", user.id)
+      .maybeSingle();
 
-  if (!activity) {
-    return NextResponse.json({ error: "Activity not found." }, { status: 404 });
+    if (readErr) {
+      return NextResponse.json({ error: readErr.message }, { status: 500 });
+    }
+    if (!activity) {
+      return NextResponse.json({ error: "Activity not found." }, { status: 404 });
+    }
+
+    const existingDebrief = (activity.ai_debrief as Record<string, unknown> | null) ?? {};
+    const existingNotes = Array.isArray(existingDebrief.voiceNotes)
+      ? (existingDebrief.voiceNotes as VoiceDiaryNote[])
+      : [];
+    const exists = existingNotes.some((n) => n.id === noteId);
+    if (!exists) {
+      return NextResponse.json({ error: "Voice note not found." }, { status: 404 });
+    }
+    const nextNotes = existingNotes.filter((n) => n.id !== noteId);
+
+    const { data: saved, error: saveErr } = await supabase
+      .from("activities")
+      .update({
+        ai_debrief: {
+          ...existingDebrief,
+          voiceNotes: nextNotes,
+        },
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", id)
+      .eq("user_id", user.id)
+      .eq("updated_at", activity.updated_at)
+      .select("id")
+      .maybeSingle();
+
+    if (saveErr) {
+      return NextResponse.json({ error: saveErr.message }, { status: 500 });
+    }
+    if (saved) {
+      return NextResponse.json({ ok: true, notes: nextNotes });
+    }
   }
 
-  const existingDebrief = (activity.ai_debrief as Record<string, unknown> | null) ?? {};
-  const existingNotes = Array.isArray(existingDebrief.voiceNotes)
-    ? (existingDebrief.voiceNotes as VoiceDiaryNote[])
-    : [];
-  const nextNotes = existingNotes.filter((n) => n.id !== noteId);
-
-  await supabase
-    .from("activities")
-    .update({
-      ai_debrief: {
-        ...existingDebrief,
-        voiceNotes: nextNotes,
-      },
-    })
-    .eq("id", id)
-    .eq("user_id", user.id);
-
-  return NextResponse.json({ ok: true, notes: nextNotes });
+  return NextResponse.json(
+    { error: "Concurrent update conflict. Please retry deleting the voice note." },
+    { status: 409 }
+  );
 }

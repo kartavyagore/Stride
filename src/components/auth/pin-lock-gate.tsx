@@ -37,17 +37,37 @@ export function PinLockGate({
   const [error, setError] = React.useState<string | null>(null);
   const [attemptsLeft, setAttemptsLeft] = React.useState<number>(MAX_PIN_ATTEMPTS);
 
+  // Refs avoid calling async verification inside React state updaters (StrictMode safe)
+  const pinRef = React.useRef("");
+  const verifyingRef = React.useRef(false);
+
   const forcePasswordLogin = React.useCallback(
     async (message?: string) => {
       if (userId) {
         lockPinSession(userId);
-        resetPinFailedAttempts(userId);
       }
+
+      let signedOut = false;
       const supabase = createSupabaseBrowserClient();
       if (supabase) {
-        await supabase.auth.signOut().catch(() => {});
+        try {
+          const { error: signOutError } = await supabase.auth.signOut();
+          signedOut = !signOutError;
+        } catch {
+          signedOut = false;
+        }
       }
-      await fetch("/api/auth/session-mark", { method: "DELETE" }).catch(() => {});
+
+      const markRes = await fetch("/api/auth/session-mark", { method: "DELETE" }).catch(
+        () => null
+      );
+
+      // Only reset PIN failed attempts AFTER remote sign-out actually succeeds so
+      // offline users cannot bypass the 5-attempt lockout by triggering sign-out.
+      if (userId && signedOut && markRes?.ok) {
+        resetPinFailedAttempts(userId);
+      }
+
       if (message) {
         toast.error(message);
       }
@@ -91,28 +111,38 @@ export function PinLockGate({
     const onLockEvent = () => {
       if (userId && hasPinLock(userId)) {
         lockPinSession(userId);
+        const record = readPinLockRecord(userId);
+        const remaining = Math.max(0, MAX_PIN_ATTEMPTS - (record?.failedAttempts ?? 0));
+        setAttemptsLeft(remaining);
+        pinRef.current = "";
         setPin("");
         setError(null);
         setLocked(true);
+        if (remaining <= 0) {
+          void forcePasswordLogin("PIN locked after 5 failed attempts. Enter your app passcode.");
+        }
       }
     };
     window.addEventListener("stride:pin-lock", onLockEvent);
     return () => window.removeEventListener("stride:pin-lock", onLockEvent);
-  }, [userId]);
+  }, [userId, forcePasswordLogin]);
 
   const submitPin = React.useCallback(
     async (candidate: string) => {
-      if (!userId || verifying) return;
+      if (!userId || verifyingRef.current) return;
+      verifyingRef.current = true;
       setVerifying(true);
       setError(null);
       try {
         const res = await verifyStoredPinLock(userId, candidate);
         if (res.ok) {
+          pinRef.current = "";
           setPin("");
           setAttemptsLeft(MAX_PIN_ATTEMPTS);
           setLocked(false);
           return;
         }
+        pinRef.current = "";
         setPin("");
         setAttemptsLeft(res.attemptsRemaining);
         setError(res.error || "Incorrect PIN.");
@@ -122,44 +152,48 @@ export function PinLockGate({
           );
         }
       } finally {
+        verifyingRef.current = false;
         setVerifying(false);
       }
     },
-    [userId, verifying, forcePasswordLogin]
+    [userId, forcePasswordLogin]
   );
 
   const handleDigit = React.useCallback(
     (digit: string) => {
-      if (verifying) return;
+      if (verifyingRef.current || attemptsLeft <= 0) return;
+      if (pinRef.current.length >= PIN_LENGTH) return;
       setError(null);
-      setPin((prev) => {
-        if (prev.length >= PIN_LENGTH) return prev;
-        const next = prev + digit;
-        if (next.length === PIN_LENGTH) {
-          void submitPin(next);
-        }
-        return next;
-      });
+      const next = pinRef.current + digit;
+      pinRef.current = next;
+      setPin(next);
+      if (next.length === PIN_LENGTH) {
+        void submitPin(next);
+      }
     },
-    [verifying, submitPin]
+    [attemptsLeft, submitPin]
   );
 
   const handleBack = React.useCallback(() => {
-    if (verifying) return;
+    if (verifyingRef.current) return;
     setError(null);
-    setPin((prev) => prev.slice(0, -1));
-  }, [verifying]);
+    const next = pinRef.current.slice(0, -1);
+    pinRef.current = next;
+    setPin(next);
+  }, []);
 
   const handleClear = React.useCallback(() => {
-    if (verifying) return;
+    if (verifyingRef.current) return;
     setError(null);
+    pinRef.current = "";
     setPin("");
-  }, [verifying]);
+  }, []);
 
-  // Support physical keyboard entry on desktop
+  // Support physical keyboard entry on desktop while ignoring OS/browser shortcuts
   React.useEffect(() => {
     if (!locked) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (/^\d$/.test(e.key)) {
         handleDigit(e.key);
       } else if (e.key === "Backspace") {
@@ -273,7 +307,7 @@ export function PinLockGate({
                 key={key}
                 type="button"
                 onClick={() => handleDigit(key)}
-                disabled={verifying}
+                disabled={verifying || attemptsLeft <= 0}
                 className="flex h-16 items-center justify-center rounded-2xl border border-border-strong bg-card font-display text-3xl font-bold text-white transition-all hover:border-primary/50 hover:bg-card/80 active:scale-95 disabled:opacity-50"
               >
                 {key}

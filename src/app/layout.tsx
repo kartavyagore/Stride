@@ -33,7 +33,7 @@ export const metadata: Metadata = {
   },
   icons: {
     icon: "/icons/icon-192.svg",
-    apple: "/icons/icon-192.svg",
+    apple: { url: "/icons/apple-touch-icon.png", sizes: "180x180", type: "image/png" },
   },
 };
 

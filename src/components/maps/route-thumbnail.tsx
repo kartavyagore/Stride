@@ -15,7 +15,9 @@ export function RouteThumbnail({
 }) {
   const path = React.useMemo(() => {
     if (!polyline) return null;
-    const pts = decodePolyline(polyline);
+    const pts = decodePolyline(polyline).filter(
+      ([lat, lng]) => Number.isFinite(lat) && Number.isFinite(lng)
+    );
     if (pts.length < 2) return null;
 
     let minLat = Infinity;
@@ -29,15 +31,22 @@ export function RouteThumbnail({
       if (lng > maxLng) maxLng = lng;
     }
 
-    const latSpan = Math.max(maxLat - minLat, 0.0005);
-    const lngSpan = Math.max(maxLng - minLng, 0.0005);
+    // Preserve true geographic aspect ratio via cos(midLat) longitude scaling
+    const midLat = (minLat + maxLat) * 0.5;
+    const cosLat = Math.max(0.01, Math.cos((midLat * Math.PI) / 180));
+    const projWidth = Math.max((maxLng - minLng) * cosLat, 0.0005 * cosLat);
+    const projHeight = Math.max(maxLat - minLat, 0.0005);
+
     const pad = 10;
-    const w = 120 - pad * 2;
-    const h = 72 - pad * 2;
+    const boxW = 120 - pad * 2;
+    const boxH = 72 - pad * 2;
+    const scale = Math.min(boxW / projWidth, boxH / projHeight);
+    const offsetX = pad + (boxW - projWidth * scale) * 0.5;
+    const offsetY = pad + (boxH - projHeight * scale) * 0.5;
 
     const coords = pts.map(([lat, lng]) => {
-      const x = pad + ((lng - minLng) / lngSpan) * w;
-      const y = pad + (1 - (lat - minLat) / latSpan) * h;
+      const x = offsetX + (lng - minLng) * cosLat * scale;
+      const y = offsetY + (maxLat - lat) * scale;
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     });
 

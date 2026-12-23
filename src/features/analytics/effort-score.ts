@@ -12,7 +12,7 @@ import type { ActivitySplit, ActivitySummary } from "@/types/domain";
  */
 export function computeRelativeEffort(activity: {
   movingTimeSec: number;
-  distanceMeters: number;
+  distanceMeters?: number;
   elevationGainM: number;
   sportType: ActivitySummary["sportType"];
   trimpLoad?: number | null;
@@ -22,7 +22,7 @@ export function computeRelativeEffort(activity: {
   let score = 0;
   let method: "TRIMP" | "RPE" | "Estimated" = "Estimated";
 
-  if (activity.trimpLoad && activity.trimpLoad > 0) {
+  if (activity.trimpLoad !== null && activity.trimpLoad !== undefined && Number.isFinite(activity.trimpLoad) && activity.trimpLoad >= 0) {
     // Calibrated so a 45-min Zone 2-3 run sits around ~45–60
     score = Math.round(activity.trimpLoad * 0.92);
     method = "TRIMP";
@@ -49,6 +49,10 @@ export function computeRelativeEffort(activity: {
   return { score, label, method };
 }
 
+function utcDayKey(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+
 /**
  * Computes a Strava-style **Fitness Score** curve over the past N days using
  * the proper exponential impulse-response constant `1 - exp(-1/tau)` (tau=42d).
@@ -64,22 +68,22 @@ export function computeFitnessScoreSeries(
 } {
   const dailyEffort = new Map<string, number>();
   for (const act of activities) {
-    if (act.status === "discarded") continue;
+    if (act.status === "discarded" || act.status === "recording") continue;
     const dt = new Date(act.startedAt);
     if (Number.isNaN(dt.getTime())) continue;
-    const key = format(dt, "yyyy-MM-dd");
+    const key = utcDayKey(dt);
     const effort = computeRelativeEffort(act).score;
     dailyEffort.set(key, (dailyEffort.get(key) ?? 0) + effort);
   }
 
   const k = 1 - Math.exp(-1 / 42);
   let fitness = 0;
-  const simDays = days + 60;
+  const simDays = days + 84;
   const out: Array<{ date: string; label: string; fitnessScore: number; effort: number }> = [];
 
   for (let i = simDays - 1; i >= 0; i--) {
     const d = subDays(now, i);
-    const key = format(d, "yyyy-MM-dd");
+    const key = utcDayKey(d);
     const effort = dailyEffort.get(key) ?? 0;
     fitness = fitness + (effort - fitness) * k;
     if (i < days) {
@@ -121,10 +125,10 @@ export function buildTrainingHeatmap(
   const map = new Map<string, { count: number; distanceMeters: number; effort: number }>();
 
   for (const act of activities) {
-    if (act.status === "discarded") continue;
+    if (act.status === "discarded" || act.status === "recording") continue;
     const dt = new Date(act.startedAt);
     if (Number.isNaN(dt.getTime())) continue;
-    const key = format(dt, "yyyy-MM-dd");
+    const key = utcDayKey(dt);
     const cur = map.get(key) ?? { count: 0, distanceMeters: 0, effort: 0 };
     cur.count += 1;
     cur.distanceMeters += act.distanceMeters;
@@ -133,7 +137,7 @@ export function buildTrainingHeatmap(
   }
 
   return days.map((d) => {
-    const key = format(d, "yyyy-MM-dd");
+    const key = utcDayKey(d);
     const cell = map.get(key) ?? { count: 0, distanceMeters: 0, effort: 0 };
     const level: 0 | 1 | 2 | 3 | 4 =
       cell.effort === 0

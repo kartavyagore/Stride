@@ -1,13 +1,78 @@
 "use client";
 
 import type { SportType, VisibilityLevel } from "@/types/domain";
-import { getUnsyncedPoints, markPointsSynced } from "./db";
+import {
+  countUnsyncedPoints,
+  getUnsyncedPoints,
+  incrementSyncAttempts,
+  markPointsDeadLettered,
+  markPointsSynced,
+  type LocalGpsPoint,
+} from "./db";
 
 export interface SyncBatchResult {
   syncedCount: number;
   remainingCount: number;
   offline: boolean;
   error: string | null;
+}
+
+const MAX_SYNC_ATTEMPTS_FOR_400 = 3;
+
+function finiteInRange(val: number | null | undefined, min: number, max: number): number | null {
+  if (val === null || val === undefined || !Number.isFinite(val)) return null;
+  if (val < min || val > max) return null;
+  return val;
+}
+
+function clampFinite(val: number | null | undefined, min: number, max: number): number | null {
+  if (val === null || val === undefined || !Number.isFinite(val)) return null;
+  return Math.max(min, Math.min(max, val));
+}
+
+function isValidCorePoint(p: LocalGpsPoint): boolean {
+  return (
+    Boolean(p.clientPointId) &&
+    Boolean(p.sessionId) &&
+    Number.isInteger(p.seq) &&
+    p.seq >= 0 &&
+    Number.isFinite(p.timestampMs) &&
+    p.timestampMs > 0 &&
+    Number.isFinite(p.lat) &&
+    p.lat >= -90 &&
+    p.lat <= 90 &&
+    Number.isFinite(p.lng) &&
+    p.lng >= -180 &&
+    p.lng <= 180
+  );
+}
+
+function serializeSanitizedPoint(p: LocalGpsPoint) {
+  const hrRaw = finiteInRange(p.heartRate, 30, 240);
+  const cadRaw = finiteInRange(p.cadence, 0, 300);
+  const heading = clampFinite(p.headingDeg, 0, 360);
+  return {
+    clientPointId: String(p.clientPointId).slice(0, 120),
+    sessionId: String(p.sessionId).slice(0, 120),
+    seq: Math.min(500_000, Math.max(0, Math.trunc(p.seq))),
+    segmentIndex: Math.min(10_000, Math.max(0, Math.trunc(p.segmentIndex ?? 0))),
+    recordedAt:
+      p.recordedAt && !Number.isNaN(Date.parse(p.recordedAt))
+        ? new Date(Date.parse(p.recordedAt)).toISOString()
+        : new Date(p.timestampMs).toISOString(),
+    timestampMs: p.timestampMs,
+    lat: p.lat,
+    lng: p.lng,
+    altitudeM: finiteInRange(p.altitudeM, -500, 10_000),
+    accuracyM: clampFinite(p.accuracyM, 0, 10_000),
+    altitudeAccuracyM: clampFinite(p.altitudeAccuracyM, 0, 10_000),
+    speedMps: finiteInRange(p.speedMps, 0, 200),
+    headingDeg: heading,
+    heartRate: hrRaw !== null ? Math.round(hrRaw) : null,
+    cadence: cadRaw !== null ? Math.round(cadRaw) : null,
+    isFilteredOut: Boolean(p.isFilteredOut),
+    filterReason: p.filterReason ? String(p.filterReason).slice(0, 120) : null,
+  };
 }
 
 /**
@@ -22,21 +87,47 @@ export async function syncSessionBatch(
   title?: string
 ): Promise<SyncBatchResult> {
   if (typeof navigator !== "undefined" && !navigator.onLine) {
-    const queued = await getUnsyncedPoints(sessionId, 5000);
+    const remainingCount = await countUnsyncedPoints(sessionId);
     return {
       syncedCount: 0,
-      remainingCount: queued.length,
+      remainingCount,
       offline: true,
       error: "Device is offline. GPS points are safely queued locally.",
     };
   }
 
   let totalSynced = 0;
+  let prevBatchSignature = "";
 
   while (true) {
     const batch = await getUnsyncedPoints(sessionId, 150);
     if (batch.length === 0) {
       return { syncedCount: totalSynced, remainingCount: 0, offline: false, error: null };
+    }
+
+    const batchSignature = `${batch[0].clientPointId}:${batch[batch.length - 1].clientPointId}:${batch.length}`;
+    if (batchSignature === prevBatchSignature) {
+      const remainingCount = await countUnsyncedPoints(sessionId);
+      return {
+        syncedCount: totalSynced,
+        remainingCount,
+        offline: false,
+        error: "Sync queue made no forward progress; will retry later.",
+      };
+    }
+    prevBatchSignature = batchSignature;
+
+    // Quarantine irreparably malformed core records before sending so they never poison a batch
+    const invalidPoints = batch.filter((p) => !isValidCorePoint(p));
+    const validPoints = batch.filter((p) => isValidCorePoint(p));
+    if (invalidPoints.length > 0) {
+      await markPointsDeadLettered(
+        invalidPoints.map((p) => p.clientPointId),
+        "invalid_core_fields"
+      );
+    }
+    if (validPoints.length === 0) {
+      continue;
     }
 
     try {
@@ -48,53 +139,55 @@ export async function syncSessionBatch(
           sportType,
           startedAt: startedAtIso,
           title,
-          points: batch.map((p) => ({
-            clientPointId: p.clientPointId,
-            sessionId: p.sessionId,
-            seq: p.seq,
-            segmentIndex: p.segmentIndex,
-            recordedAt: p.recordedAt,
-            timestampMs: p.timestampMs,
-            lat: p.lat,
-            lng: p.lng,
-            altitudeM: p.altitudeM,
-            accuracyM: p.accuracyM,
-            altitudeAccuracyM: p.altitudeAccuracyM,
-            speedMps: p.speedMps,
-            headingDeg: p.headingDeg,
-            heartRate: p.heartRate,
-            cadence: p.cadence,
-            isFilteredOut: p.isFilteredOut,
-            filterReason: p.filterReason,
-          })),
+          points: validPoints.map(serializeSanitizedPoint),
         }),
       });
 
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
-        const remaining = await getUnsyncedPoints(sessionId, 5000);
+        const ids = validPoints.map((p) => p.clientPointId);
+
+        if (response.status === 400) {
+          await incrementSyncAttempts(ids);
+          const poisoned = validPoints.filter(
+            (p) => (p.syncAttempts ?? 0) + 1 >= MAX_SYNC_ATTEMPTS_FOR_400
+          );
+          if (poisoned.length > 0) {
+            await markPointsDeadLettered(
+              poisoned.map((p) => p.clientPointId),
+              "http_400_rejected"
+            );
+            // Retry next iteration to drain remaining valid points
+            if (poisoned.length === validPoints.length) {
+              continue;
+            }
+          }
+        }
+
+        const remainingCount = await countUnsyncedPoints(sessionId);
         return {
           syncedCount: totalSynced,
-          remainingCount: remaining.length,
+          remainingCount,
           offline: false,
           error: body.error || `Sync failed with status ${response.status}`,
         };
       }
 
-      const ids = batch.map((p) => p.clientPointId);
+      const ids = validPoints.map((p) => p.clientPointId);
       await markPointsSynced(ids);
       totalSynced += ids.length;
 
-      // Short batch means queue is now empty
+      // Short batch means queue is likely empty — loop check confirms cleanly
       if (batch.length < 150) {
-        return { syncedCount: totalSynced, remainingCount: 0, offline: false, error: null };
+        const remainingCount = await countUnsyncedPoints(sessionId);
+        return { syncedCount: totalSynced, remainingCount, offline: false, error: null };
       }
     } catch (err) {
-      const remaining = await getUnsyncedPoints(sessionId, 5000);
+      const remainingCount = await countUnsyncedPoints(sessionId);
       return {
         syncedCount: totalSynced,
-        remainingCount: remaining.length,
-        offline: !navigator.onLine,
+        remainingCount,
+        offline: typeof navigator !== "undefined" ? !navigator.onLine : false,
         error: err instanceof Error ? err.message : "Network error during GPS sync.",
       };
     }

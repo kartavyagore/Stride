@@ -49,6 +49,21 @@ export function computeGradeAdjustedPace(points: GpsPoint[]): number | null {
   let equivMeters = 0;
   let totalTimeSec = 0;
 
+  // Apply simple 3-point moving average to altitude to suppress single-fix GPS vertical jitter
+  const smoothedAlt: Array<number | null> = accepted.map((pt, idx) => {
+    if (pt.altitudeM === null) return null;
+    const vals = [pt.altitudeM];
+    const prev = accepted[idx - 1];
+    const next = accepted[idx + 1];
+    if (prev && prev.segmentIndex === pt.segmentIndex && prev.altitudeM !== null) {
+      vals.push(prev.altitudeM);
+    }
+    if (next && next.segmentIndex === pt.segmentIndex && next.altitudeM !== null) {
+      vals.push(next.altitudeM);
+    }
+    return vals.reduce((s, v) => s + v, 0) / vals.length;
+  });
+
   for (let i = 1; i < accepted.length; i++) {
     const prev = accepted[i - 1];
     const curr = accepted[i];
@@ -60,9 +75,12 @@ export function computeGradeAdjustedPace(points: GpsPoint[]): number | null {
     const dist = haversineDistanceMeters(prev.lat, prev.lng, curr.lat, curr.lng);
     if (dist < 1) continue;
 
-    const dAlt =
-      prev.altitudeM !== null && curr.altitudeM !== null ? curr.altitudeM - prev.altitudeM : 0;
-    const grade = dist > 5 ? dAlt / dist : 0;
+    const aPrev = smoothedAlt[i - 1];
+    const aCurr = smoothedAlt[i];
+    const rawDAlt = aPrev !== null && aCurr !== null ? aCurr - aPrev : 0;
+    // Deadband of 1m per step suppresses flat-ground elevation noise
+    const dAlt = Math.abs(rawDAlt) < 1 ? 0 : rawDAlt;
+    const grade = dist > 10 ? dAlt / dist : 0;
     const factor = minettiEnergyCostFactor(grade);
     equivMeters += dist * Math.max(0.55, Math.min(2.8, factor));
     totalTimeSec += dtSec;
@@ -97,27 +115,26 @@ export function computeHeartRateMetrics(
   cardiacDriftPct: number | null;
   aerobicEfficiency: number | null;
 } | null {
-  const accepted = points.filter(
-    (p): p is GpsPoint & { heartRate: number } =>
-      !p.isFilteredOut && p.heartRate !== null && p.heartRate >= 35 && p.heartRate <= 240
-  );
+  const accepted = points
+    .filter(
+      (p): p is GpsPoint & { heartRate: number } =>
+        !p.isFilteredOut && p.heartRate !== null && p.heartRate >= 35 && p.heartRate <= 240
+    )
+    .sort((a, b) => a.seq - b.seq);
   if (accepted.length < 3) return null;
 
   const maxHr = options.maxHr ?? 190;
-  const restingHr = options.restingHr ?? 60;
+  const restingHr = Math.min(options.restingHr ?? 60, maxHr - 30);
   const zones: HrZoneDistribution = { z1: 0, z2: 0, z3: 0, z4: 0, z5: 0 };
   let trimp = 0;
 
-  // Half-split tracking for cardiac drift / aerobic decoupling
-  const mid = Math.floor(accepted.length / 2);
-  let firstDist = 0,
-    firstTime = 0,
-    firstHrSum = 0,
-    firstHrCount = 0;
-  let secondDist = 0,
-    secondTime = 0,
-    secondHrSum = 0,
-    secondHrCount = 0;
+  interface HrSegment {
+    dtSec: number;
+    dist: number;
+    avgBpm: number;
+  }
+  const segments: HrSegment[] = [];
+  let totalValidTimeSec = 0;
 
   for (let i = 1; i < accepted.length; i++) {
     const prev = accepted[i - 1];
@@ -134,26 +151,40 @@ export function computeHeartRateMetrics(
     const hrr = Math.max(0, Math.min(1, (avgBpm - restingHr) / Math.max(30, maxHr - restingHr)));
     trimp += (dtSec / 60) * hrr * 0.64 * Math.exp(1.92 * hrr);
 
-    const d = haversineDistanceMeters(prev.lat, prev.lng, curr.lat, curr.lng);
-    if (i <= mid) {
-      firstDist += d;
-      firstTime += dtSec;
-      firstHrSum += avgBpm;
-      firstHrCount += 1;
+    const dist = haversineDistanceMeters(prev.lat, prev.lng, curr.lat, curr.lng);
+    segments.push({ dtSec, dist, avgBpm });
+    totalValidTimeSec += dtSec;
+  }
+
+  // Split cardiac drift halves by elapsed active time (not raw point index)
+  const halfTimeSec = totalValidTimeSec / 2;
+  let elapsed = 0;
+  let firstDist = 0,
+    firstTime = 0,
+    firstHrWeighted = 0;
+  let secondDist = 0,
+    secondTime = 0,
+    secondHrWeighted = 0;
+
+  for (const seg of segments) {
+    if (elapsed + seg.dtSec / 2 <= halfTimeSec) {
+      firstDist += seg.dist;
+      firstTime += seg.dtSec;
+      firstHrWeighted += seg.avgBpm * seg.dtSec;
     } else {
-      secondDist += d;
-      secondTime += dtSec;
-      secondHrSum += avgBpm;
-      secondHrCount += 1;
+      secondDist += seg.dist;
+      secondTime += seg.dtSec;
+      secondHrWeighted += seg.avgBpm * seg.dtSec;
     }
+    elapsed += seg.dtSec;
   }
 
   let cardiacDriftPct: number | null = null;
   let aerobicEfficiency: number | null = null;
 
-  if (firstTime > 60 && secondTime > 60 && firstHrCount > 0 && secondHrCount > 0) {
-    const ef1 = (firstDist / firstTime) * 60 / (firstHrSum / firstHrCount); // m/min per bpm
-    const ef2 = (secondDist / secondTime) * 60 / (secondHrSum / secondHrCount);
+  if (firstTime > 60 && secondTime > 60 && firstHrWeighted > 0 && secondHrWeighted > 0) {
+    const ef1 = (firstDist / firstTime) * 60 / (firstHrWeighted / firstTime); // m/min per bpm
+    const ef2 = (secondDist / secondTime) * 60 / (secondHrWeighted / secondTime);
     if (ef1 > 0.1) {
       cardiacDriftPct = Number((((ef1 - ef2) / ef1) * 100).toFixed(1));
       aerobicEfficiency = Number(((ef1 + ef2) / 2).toFixed(3));
@@ -175,6 +206,7 @@ export function computeHeartRateMetrics(
 export function computeFitnessFatigueSeries(
   activities: Array<
     Pick<ActivitySummary, "startedAt" | "movingTimeSec" | "distanceMeters" | "sportType"> & {
+      status?: ActivitySummary["status"];
       trimpLoad?: number | null;
       rpe?: number | null;
     }
@@ -192,12 +224,13 @@ export function computeFitnessFatigueSeries(
   const dailyMap = new Map<string, number>();
 
   for (const act of activities) {
+    if (act.status === "discarded" || act.status === "recording") continue;
     const dt = new Date(act.startedAt);
     if (Number.isNaN(dt.getTime())) continue;
-    const key = format(dt, "yyyy-MM-dd");
+    const key = dt.toISOString().slice(0, 10);
 
     let load: number;
-    if (act.trimpLoad && act.trimpLoad > 0) {
+    if (act.trimpLoad !== null && act.trimpLoad !== undefined && act.trimpLoad >= 0) {
       load = act.trimpLoad;
     } else if (act.rpe && act.rpe >= 1) {
       // Session-RPE Foster method (minutes × RPE × 0.18 scaled to TRIMP range)
@@ -218,17 +251,18 @@ export function computeFitnessFatigueSeries(
     dailyMap.set(key, (dailyMap.get(key) ?? 0) + load);
   }
 
-  // Warm up 42 days before display window for smooth CTL initialization
-  const totalSimDays = days + 42;
-  const kCtl = 2 / (42 + 1);
-  const kAtl = 2 / (7 + 1);
+  // Warm up 84 days (2× tau) and use the exact Banister impulse-response constants
+  // matching computeFitnessScoreSeries (1 - exp(-1/tau)).
+  const totalSimDays = days + 84;
+  const kCtl = 1 - Math.exp(-1 / 42);
+  const kAtl = 1 - Math.exp(-1 / 7);
   let ctl = 0;
   let atl = 0;
   const fullSeries: FitnessFatiguePoint[] = [];
 
   for (let i = totalSimDays - 1; i >= 0; i--) {
     const d = subDays(now, i);
-    const key = format(d, "yyyy-MM-dd");
+    const key = d.toISOString().slice(0, 10);
     const dailyLoad = Number((dailyMap.get(key) ?? 0).toFixed(1));
     ctl = ctl + (dailyLoad - ctl) * kCtl;
     atl = atl + (dailyLoad - atl) * kAtl;

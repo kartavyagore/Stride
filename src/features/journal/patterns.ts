@@ -17,11 +17,34 @@ const TAG_KEYWORDS: Array<{ tag: string; patterns: string[] }> = [
   { tag: "hydration", patterns: ["water", "thirsty", "hydrated", "dehydrated", "coffee"] },
 ];
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesPhrase(lowerText: string, phrase: string): boolean {
+  const re = new RegExp(`\\b${escapeRegex(phrase)}\\b`, "i");
+  return re.test(lowerText);
+}
+
+function matchesUnnegated(lowerText: string, pattern: RegExp): boolean {
+  const globalRe = new RegExp(`\\b(?:${pattern.source})\\b`, "gi");
+  let match: RegExpExecArray | null;
+  while ((match = globalRe.exec(lowerText)) !== null) {
+    const prefix = lowerText.slice(Math.max(0, match.index - 22), match.index);
+    if (/\b(?:not|no|never|without|zero|hardly|didn'?t(?:\s+feel)?|wasn'?t|isn'?t)\s+$/.test(prefix)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 export function extractDiaryTags(transcript: string): string[] {
-  const lower = transcript.toLowerCase();
+  // Exclude "warm-up" / "warmup" from triggering heat tag
+  const cleaned = transcript.toLowerCase().replace(/\bwarm[\s-]?ups?\b/g, "");
   const found: string[] = [];
   for (const entry of TAG_KEYWORDS) {
-    if (entry.patterns.some((kw) => lower.includes(kw))) {
+    if (entry.patterns.some((kw) => matchesPhrase(cleaned, kw))) {
       found.push(entry.tag);
     }
   }
@@ -30,19 +53,21 @@ export function extractDiaryTags(transcript: string): string[] {
 
 export function inferDiaryMood(transcript: string): DiaryMood | null {
   const lower = transcript.toLowerCase();
-  if (/(amazing|awesome|effortless|best|incredible|super strong|felt great)/.test(lower)) {
-    return "great";
-  }
-  if (/(sore|pain|hurt|stiff|tight|injury|ache)/.test(lower)) {
+  // Prioritize negative/injury cues before positive ones so
+  // "great start, then knee pain" maps to "sore".
+  if (matchesUnnegated(lower, /sore|pain|hurt|stiff|tight|injury|injured|ache|aching/)) {
     return "sore";
   }
-  if (/(tired|exhausted|heavy|sluggish|drained|sleepy|rough)/.test(lower)) {
+  if (matchesUnnegated(lower, /tired|exhausted|heavy legs|sluggish|drained|sleepy|fatigued|rough/)) {
     return "tired";
   }
-  if (/(good|nice|pleasant|smooth|solid|happy|calm|fresh)/.test(lower)) {
+  if (matchesUnnegated(lower, /amazing|awesome|effortless|best|incredible|super strong|felt great|great/)) {
+    return "great";
+  }
+  if (matchesUnnegated(lower, /good|nice|pleasant|smooth|solid|happy|calm|fresh/)) {
     return "good";
   }
-  if (/(okay|ok|average|normal|fine)/.test(lower)) {
+  if (matchesUnnegated(lower, /okay|ok|average|normal|fine/)) {
     return "okay";
   }
   return null;
@@ -60,23 +85,64 @@ export interface DiaryPatternInsight {
   tone: "positive" | "warning" | "neutral";
 }
 
+function computeDistanceWeightedPace(items: ActivitySummary[]): number | null {
+  let totalDist = 0;
+  let totalTime = 0;
+  for (const a of items) {
+    if (
+      typeof a.distanceMeters === "number" &&
+      Number.isFinite(a.distanceMeters) &&
+      a.distanceMeters >= 50 &&
+      typeof a.movingTimeSec === "number" &&
+      Number.isFinite(a.movingTimeSec) &&
+      a.movingTimeSec > 0
+    ) {
+      totalDist += a.distanceMeters;
+      totalTime += a.movingTimeSec;
+    }
+  }
+  if (totalDist < 50 || totalTime <= 0) return null;
+  return totalTime / (totalDist / 1000);
+}
+
 /**
  * Finds real, honest correlations across saved voice-diary notes and activity telemetry.
- * Never fabricates insights when sample sizes are insufficient.
+ * Compares each activity strictly against its own sport's weighted baseline pace.
  */
 export function computeDiaryPatterns(activities: ActivitySummary[]): DiaryPatternInsight[] {
-  const withNotes = activities.filter(
+  const validActivities = activities.filter((a) => a.status !== "discarded");
+  const withNotes = validActivities.filter(
     (a) => Array.isArray(a.aiDebrief?.voiceNotes) && a.aiDebrief!.voiceNotes!.length > 0
   );
   if (withNotes.length === 0) return [];
 
-  const baselinePaces = activities
-    .map((a) => a.avgPaceSecPerKm)
-    .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
-  const overallAvgPace =
-    baselinePaces.length > 0
-      ? baselinePaces.reduce((s, v) => s + v, 0) / baselinePaces.length
-      : null;
+  // Per-sport distance-weighted baseline pace so cycling/running/walking never mix
+  const sportBaselines = new Map<string, number>();
+  for (const sport of ["running", "walking", "hiking", "cycling"]) {
+    const base = computeDistanceWeightedPace(
+      validActivities.filter((a) => a.sportType === sport)
+    );
+    if (base !== null) sportBaselines.set(sport, base);
+  }
+
+  const computeRelativeDelta = (list: ActivitySummary[]): number | null => {
+    const diffs: Array<{ diff: number; weight: number }> = [];
+    for (const a of list) {
+      const base = sportBaselines.get(a.sportType);
+      if (
+        base !== undefined &&
+        typeof a.avgPaceSecPerKm === "number" &&
+        Number.isFinite(a.avgPaceSecPerKm) &&
+        a.avgPaceSecPerKm > 0 &&
+        a.distanceMeters >= 50
+      ) {
+        diffs.push({ diff: a.avgPaceSecPerKm - base, weight: a.distanceMeters });
+      }
+    }
+    if (diffs.length === 0) return null;
+    const totalW = diffs.reduce((s, x) => s + x.weight, 0);
+    return Math.round(diffs.reduce((s, x) => s + x.diff * x.weight, 0) / totalW);
+  };
 
   const byTag = new Map<string, ActivitySummary[]>();
   const byMood = new Map<DiaryMood, ActivitySummary[]>();
@@ -104,21 +170,18 @@ export function computeDiaryPatterns(activities: ActivitySummary[]): DiaryPatter
   const insights: DiaryPatternInsight[] = [];
 
   for (const [tag, list] of byTag.entries()) {
-    const paces = list
-      .map((a) => a.avgPaceSecPerKm)
-      .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
-    const avgPace = paces.length > 0 ? paces.reduce((s, v) => s + v, 0) / paces.length : null;
-    const delta = avgPace !== null && overallAvgPace !== null ? Math.round(avgPace - overallAvgPace) : null;
+    const avgPace = computeDistanceWeightedPace(list);
+    const delta = list.length >= 2 ? computeRelativeDelta(list) : null;
     const avgDist = list.reduce((s, a) => s + a.distanceMeters, 0) / list.length;
 
     let summary = `Mentioned in ${list.length} workout${list.length === 1 ? "" : "s"}`;
     let tone: DiaryPatternInsight["tone"] = "neutral";
     if (delta !== null && Math.abs(delta) >= 5 && list.length >= 2) {
       if (delta < 0) {
-        summary += ` · ${Math.abs(delta)}s/km faster than your average`;
+        summary += ` · ${Math.abs(delta)}s/km faster than your sport avg`;
         tone = "positive";
       } else {
-        summary += ` · ${delta}s/km slower than your average`;
+        summary += ` · ${delta}s/km slower than your sport avg`;
         tone = "warning";
       }
     } else if (tag === "knee" || tag === "sore" || tag === "tired") {
@@ -132,7 +195,7 @@ export function computeDiaryPatterns(activities: ActivitySummary[]): DiaryPatter
       label: `#${tag}`,
       tag,
       sampleCount: list.length,
-      avgPaceSecPerKm: avgPace ? Number(avgPace.toFixed(1)) : null,
+      avgPaceSecPerKm: avgPace !== null ? Number(avgPace.toFixed(1)) : null,
       paceDeltaSecPerKm: delta,
       avgDistanceMeters: Number(avgDist.toFixed(1)),
       summary,
@@ -142,22 +205,27 @@ export function computeDiaryPatterns(activities: ActivitySummary[]): DiaryPatter
 
   for (const [mood, list] of byMood.entries()) {
     if (list.length < 1) continue;
-    const paces = list
-      .map((a) => a.avgPaceSecPerKm)
-      .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
-    const avgPace = paces.length > 0 ? paces.reduce((s, v) => s + v, 0) / paces.length : null;
-    const delta = avgPace !== null && overallAvgPace !== null ? Math.round(avgPace - overallAvgPace) : null;
+    const avgPace = computeDistanceWeightedPace(list);
+    const delta = list.length >= 2 ? computeRelativeDelta(list) : null;
     const avgDist = list.reduce((s, a) => s + a.distanceMeters, 0) / list.length;
+
+    let summary = `${list.length} workout${list.length === 1 ? "" : "s"} logged as "${mood}"`;
+    if (delta !== null && Math.abs(delta) >= 5 && list.length >= 2) {
+      summary +=
+        delta < 0
+          ? ` · ${Math.abs(delta)}s/km faster than sport avg`
+          : ` · ${delta}s/km slower than sport avg`;
+    }
 
     insights.push({
       id: `mood:${mood}`,
       label: `Feeling ${mood}`,
       tag: mood,
       sampleCount: list.length,
-      avgPaceSecPerKm: avgPace ? Number(avgPace.toFixed(1)) : null,
+      avgPaceSecPerKm: avgPace !== null ? Number(avgPace.toFixed(1)) : null,
       paceDeltaSecPerKm: delta,
       avgDistanceMeters: Number(avgDist.toFixed(1)),
-      summary: `${list.length} workout${list.length === 1 ? "" : "s"} logged as "${mood}"`,
+      summary,
       tone: mood === "great" || mood === "good" ? "positive" : mood === "sore" || mood === "tired" ? "warning" : "neutral",
     });
   }

@@ -75,7 +75,8 @@ export function haversineDistanceMeters(
     Math.sin(dLat / 2) * Math.sin(dLat / 2) +
     Math.cos(rLat1) * Math.cos(rLat2) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
 
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  const clampedA = Math.min(1, Math.max(0, a));
+  const c = 2 * Math.atan2(Math.sqrt(clampedA), Math.sqrt(1 - clampedA));
   return EARTH_RADIUS_M * c;
 }
 
@@ -369,27 +370,37 @@ export function computeSplits(
         ? curr.altitudeM - prev.altitudeM
         : 0;
 
-    if (curr.heartRate !== null) {
+    if (curr.heartRate !== null && Number.isFinite(curr.heartRate) && curr.heartRate >= 30 && curr.heartRate <= 240) {
       hrSum += curr.heartRate;
       hrCount += 1;
     }
 
     if (splitDist + segDist >= splitLengthMeters && segDist > 0) {
-      const remaining = splitLengthMeters - splitDist;
-      const ratio = remaining / segDist;
-      splitDist += remaining;
-      splitElapsed += dtSec * ratio;
-      splitMoving += segMoving * ratio;
-      splitElevDelta += segElev * ratio;
-      pushSplit(curr.seq);
+      let remainingDist = segDist;
+      let remainingDt = dtSec;
+      let remainingMoving = segMoving;
+      let remainingElev = segElev;
 
-      const leftover = segDist - remaining;
-      if (leftover > 0) {
-        const leftRatio = leftover / segDist;
-        splitDist = leftover;
-        splitElapsed = dtSec * leftRatio;
-        splitMoving = segMoving * leftRatio;
-        splitElevDelta = segElev * leftRatio;
+      while (splitDist + remainingDist >= splitLengthMeters && remainingDist > 0) {
+        const needed = splitLengthMeters - splitDist;
+        const ratio = needed / remainingDist;
+        splitDist += needed;
+        splitElapsed += remainingDt * ratio;
+        splitMoving += remainingMoving * ratio;
+        splitElevDelta += remainingElev * ratio;
+        pushSplit(curr.seq);
+
+        remainingDist -= needed;
+        remainingDt *= 1 - ratio;
+        remainingMoving *= 1 - ratio;
+        remainingElev *= 1 - ratio;
+      }
+
+      if (remainingDist > 0) {
+        splitDist = remainingDist;
+        splitElapsed = remainingDt;
+        splitMoving = remainingMoving;
+        splitElevDelta = remainingElev;
         startSeq = curr.seq;
       }
     } else {
@@ -740,24 +751,35 @@ export function decodePolyline(encoded: string): Array<[number, number]> {
   let lng = 0;
 
   while (index < encoded.length) {
-    let b: number;
+    let b = 0;
     let shift = 0;
     let result = 0;
+    let incomplete = false;
     do {
+      if (index >= encoded.length) {
+        incomplete = true;
+        break;
+      }
       b = encoded.charCodeAt(index++) - 63;
       result |= (b & 0x1f) << shift;
       shift += 5;
-    } while (b >= 0x20 && index < encoded.length);
+    } while (b >= 0x20);
+    if (incomplete) break;
     const dLat = (result & 1) !== 0 ? ~(result >> 1) : result >> 1;
     lat += dLat;
 
     shift = 0;
     result = 0;
     do {
+      if (index >= encoded.length) {
+        incomplete = true;
+        break;
+      }
       b = encoded.charCodeAt(index++) - 63;
       result |= (b & 0x1f) << shift;
       shift += 5;
-    } while (b >= 0x20 && index < encoded.length);
+    } while (b >= 0x20);
+    if (incomplete) break;
     const dLng = (result & 1) !== 0 ? ~(result >> 1) : result >> 1;
     lng += dLng;
 
@@ -784,7 +806,7 @@ export function trimRouteForPrivacy(
 
   let startIdx = 0;
   while (
-    startIdx < coords.length - 2 &&
+    startIdx < coords.length &&
     haversineDistanceMeters(start[0], start[1], coords[startIdx][0], coords[startIdx][1]) <
       radiusMeters
   ) {
@@ -793,7 +815,7 @@ export function trimRouteForPrivacy(
 
   let endIdx = coords.length - 1;
   while (
-    endIdx > startIdx + 1 &&
+    endIdx >= 0 &&
     haversineDistanceMeters(end[0], end[1], coords[endIdx][0], coords[endIdx][1]) <
       radiusMeters
   ) {

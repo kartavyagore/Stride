@@ -28,7 +28,15 @@ export async function POST(request: Request) {
     );
   }
 
-  if (Date.parse(parsed.data.endsAt) <= Date.parse(parsed.data.startsAt)) {
+  const startMs = Date.parse(parsed.data.startsAt);
+  const endMs = Date.parse(parsed.data.endsAt);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+    return NextResponse.json(
+      { error: "Invalid start or end date." },
+      { status: 400 }
+    );
+  }
+  if (endMs <= startMs) {
     return NextResponse.json(
       { error: "End date must be after start date." },
       { status: 400 }
@@ -56,11 +64,14 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: error?.message || "Could not create challenge." }, { status: 400 });
   }
 
-  await supabase.from("challenge_participants").insert({
+  const { error: partErr } = await supabase.from("challenge_participants").insert({
     challenge_id: data.id,
     user_id: user.id,
     progress_value: 0,
   });
+  if (partErr) {
+    console.error("[POST /api/social/challenges] creator join failed:", partErr.message);
+  }
 
   return NextResponse.json({ challenge: data }, { status: 201 });
 }

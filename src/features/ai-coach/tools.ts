@@ -1,4 +1,4 @@
-import { startOfMonth, startOfWeek, startOfYear } from "date-fns";
+import { startOfMonth, startOfWeek, startOfYear, subMonths, subWeeks, subYears } from "date-fns";
 import { tool } from "ai";
 import { z } from "zod";
 import {
@@ -11,12 +11,16 @@ import { computeFitnessFatigueSeries } from "@/features/analytics/sports-science
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import {
   getActivityDetail,
+  listAllUserActivities,
   listPersonalRecords,
   listUserActivities,
 } from "@/services/activities";
 
+const KM_PER_MI = 1.609344;
+const M_PER_FT = 0.3048;
+
 /**
- * Builds the 8 database-grounded structured tools for STRIDE AI Coach.
+ * Builds the 11 database-grounded structured tools for STRIDE AI Coach.
  * Every tool strictly scopes queries to the authenticated `userId`.
  */
 export function buildCoachTools(userId: string) {
@@ -103,7 +107,8 @@ export function buildCoachTools(userId: string) {
         weeks: z.number().int().min(1).max(16).default(4),
       }),
       execute: async ({ weeks }) => {
-        const activities = await listUserActivities(userId, { limit: 200 });
+        const fromIso = subWeeks(startOfWeek(new Date(), { weekStartsOn: 1 }), weeks + 4).toISOString();
+        const activities = await listAllUserActivities(userId, { fromIso });
         const series = buildAnalyticsSeries(activities, "weekly", weeks);
         const consistency = computeConsistency(activities);
         return {
@@ -121,7 +126,8 @@ export function buildCoachTools(userId: string) {
         months: z.number().int().min(1).max(12).default(6),
       }),
       execute: async ({ months }) => {
-        const activities = await listUserActivities(userId, { limit: 300 });
+        const fromIso = subMonths(startOfMonth(new Date()), months).toISOString();
+        const activities = await listAllUserActivities(userId, { fromIso });
         const series = buildAnalyticsSeries(activities, "monthly", months);
         const walkVsRun = compareWalkingVsRunning(activities);
         return {
@@ -204,7 +210,16 @@ export function buildCoachTools(userId: string) {
         granularity: z.enum(["weekly", "monthly", "quarterly", "yearly"]).default("weekly"),
       }),
       execute: async ({ granularity }) => {
-        const activities = await listUserActivities(userId, { limit: 300 });
+        const now = new Date();
+        const fromIso =
+          granularity === "yearly"
+            ? subYears(startOfYear(now), 4).toISOString()
+            : granularity === "quarterly"
+              ? subMonths(startOfMonth(now), 15).toISOString()
+              : granularity === "monthly"
+                ? subMonths(startOfMonth(now), 7).toISOString()
+                : subWeeks(startOfWeek(now, { weekStartsOn: 1 }), 10).toISOString();
+        const activities = await listAllUserActivities(userId, { fromIso });
         return {
           provenance: "calculated_from_gps_db",
           totalActivities: activities.length,
@@ -228,17 +243,20 @@ export function buildCoachTools(userId: string) {
         weeks: z.number().int().min(1).max(12).default(4),
       }),
       execute: async ({ goal, daysPerWeek, weeks }) => {
-        const activities = await listUserActivities(userId, { limit: 100 });
+        const fourWeeksAgoIso = subWeeks(new Date(), 4).toISOString();
+        const activities = await listAllUserActivities(userId, { fromIso: fourWeeksAgoIso });
         const weekly = buildAnalyticsSeries(activities, "weekly", 4);
         const avgWeeklyKm =
           weekly.reduce((s, w) => s + w.totalDistanceMeters / 1000, 0) /
           Math.max(1, weekly.length);
-        const runItems = activities.filter((a) => a.sportType === "running" && a.avgPaceSecPerKm);
+        const runItems = activities.filter(
+          (a) => a.sportType === "running" && a.distanceMeters >= 50 && a.movingTimeSec > 0
+        );
+        const totalRunDist = runItems.reduce((s, a) => s + a.distanceMeters, 0);
+        const totalRunTime = runItems.reduce((s, a) => s + a.movingTimeSec, 0);
         const baselineRunPace =
-          runItems.length > 0
-            ? Math.round(
-                runItems.reduce((s, a) => s + (a.avgPaceSecPerKm ?? 0), 0) / runItems.length
-              )
+          totalRunDist >= 50 && totalRunTime > 0
+            ? Math.round(totalRunTime / (totalRunDist / 1000))
             : null;
 
         return {
@@ -263,14 +281,16 @@ export function buildCoachTools(userId: string) {
       inputSchema: z.object({}),
       execute: async () => {
         const supabase = await createSupabaseServerClient();
-        const activities = await listUserActivities(userId, { limit: 200 });
+        // 42 displayed days + 84 warmup days = 126 days window
+        const fromIso = subWeeks(new Date(), 19).toISOString();
+        const activities = await listAllUserActivities(userId, { fromIso });
         const load = computeFitnessFatigueSeries(activities, 42);
         const fitness = computeFitnessScoreSeries(activities, 42);
 
         let latestCheckin = null;
         let latestBandHealth = null;
         if (supabase) {
-          const [{ data: checkins }, { data: health }] = await Promise.all([
+          const [{ data: checkins, error: cErr }, { data: health, error: hErr }] = await Promise.all([
             supabase
               .from("readiness_checkins")
               .select("checkin_date, sleep_hours, resting_heart_rate, mood, soreness, energy")
@@ -284,6 +304,8 @@ export function buildCoachTools(userId: string) {
               .order("metric_date", { ascending: false })
               .limit(1),
           ]);
+          if (cErr) console.error("[getReadinessAndLoad] checkins error:", cErr.message);
+          if (hErr) console.error("[getReadinessAndLoad] health error:", hErr.message);
           latestCheckin = checkins?.[0] ?? null;
           latestBandHealth = health?.[0] ?? null;
         }
@@ -310,38 +332,62 @@ export function buildCoachTools(userId: string) {
       execute: async () => {
         const supabase = await createSupabaseServerClient();
         if (!supabase) return { goals: [] };
-        const [{ data: goals }, activities] = await Promise.all([
-          supabase.from("user_goals").select("*").eq("user_id", userId).eq("is_active", true),
-          listUserActivities(userId, { limit: 250 }),
-        ]);
-
         const now = new Date();
-        const weekStart = startOfWeek(now, { weekStartsOn: 1 }).getTime();
-        const monthStart = startOfMonth(now).getTime();
-        const yearStart = startOfYear(now).getTime();
+        const yearStart = startOfYear(now);
+        const weekStart = startOfWeek(now, { weekStartsOn: 1 });
+        const monthStart = startOfMonth(now);
+        const earliestMs = Math.min(yearStart.getTime(), weekStart.getTime(), monthStart.getTime());
+
+        const [{ data: goals, error: goalsErr }, activities] = await Promise.all([
+          supabase.from("user_goals").select("*").eq("user_id", userId).eq("is_active", true),
+          listAllUserActivities(userId, { fromIso: new Date(earliestMs).toISOString() }),
+        ]);
+        if (goalsErr) {
+          console.error("[getGoalsProgress] goals query error:", goalsErr.message);
+          return { goals: [] };
+        }
 
         return {
           goals: (goals ?? []).map((g) => {
-            const startMs = g.period === "weekly" ? weekStart : g.period === "monthly" ? monthStart : yearStart;
+            const startMs =
+              g.period === "weekly"
+                ? weekStart.getTime()
+                : g.period === "monthly"
+                  ? monthStart.getTime()
+                  : yearStart.getTime();
             const matching = activities.filter(
-              (a) => a.status !== "discarded" && (!g.sport_type || a.sportType === g.sport_type) && Date.parse(a.startedAt) >= startMs
+              (a) =>
+                a.status === "completed" &&
+                (!g.sport_type || a.sportType === g.sport_type) &&
+                Date.parse(a.startedAt) >= startMs
             );
-            const current =
-              g.goal_type === "distance"
-                ? matching.reduce((s, a) => s + a.distanceMeters / 1000, 0)
-                : g.goal_type === "duration"
-                  ? matching.reduce((s, a) => s + a.movingTimeSec / 60, 0)
-                  : g.goal_type === "elevation"
-                    ? matching.reduce((s, a) => s + a.elevationGainM, 0)
-                    : matching.length;
+            const unitLower = String(g.unit ?? "").toLowerCase().trim();
+            let current = 0;
+            if (g.goal_type === "distance") {
+              const km = matching.reduce((s, a) => s + a.distanceMeters / 1000, 0);
+              current = unitLower === "mi" || unitLower === "miles" ? km / KM_PER_MI : km;
+            } else if (g.goal_type === "duration") {
+              const min = matching.reduce((s, a) => s + a.movingTimeSec / 60, 0);
+              current = unitLower === "hr" || unitLower === "hrs" || unitLower === "h" ? min / 60 : min;
+            } else if (g.goal_type === "elevation") {
+              const m = matching.reduce((s, a) => s + a.elevationGainM, 0);
+              current = unitLower === "ft" || unitLower === "feet" ? m / M_PER_FT : m;
+            } else {
+              current = matching.length;
+            }
+            const target = Number(g.target_value);
+            const progressPct =
+              Number.isFinite(target) && target > 0
+                ? Math.min(100, Math.round((current / target) * 100))
+                : 0;
             return {
               id: g.id,
               title: g.title,
               period: g.period,
-              targetValue: Number(g.target_value),
+              targetValue: target,
               currentValue: Number(current.toFixed(1)),
               unit: g.unit,
-              progressPct: Math.min(100, Math.round((current / Number(g.target_value)) * 100)),
+              progressPct,
             };
           }),
         };
@@ -354,11 +400,15 @@ export function buildCoachTools(userId: string) {
       execute: async () => {
         const supabase = await createSupabaseServerClient();
         if (!supabase) return { gear: [] };
-        const { data } = await supabase
+        const { data, error } = await supabase
           .from("gear_items")
           .select("id, name, brand, category, total_distance_meters, max_distance_meters, is_retired")
           .eq("user_id", userId)
           .eq("is_retired", false);
+        if (error) {
+          console.error("[getGearStatus] query error:", error.message);
+          return { gear: [] };
+        }
         return {
           gear: (data ?? []).map((g) => ({
             name: g.name,

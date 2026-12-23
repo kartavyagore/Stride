@@ -7,6 +7,9 @@ export function getSupabasePublishableKey(): string {
 }
 
 export function getSupabaseSecretKey(): string {
+  if (typeof window !== "undefined") {
+    return "";
+  }
   return process.env.SUPABASE_SECRET_KEY || "";
 }
 

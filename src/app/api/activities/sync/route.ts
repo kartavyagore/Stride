@@ -31,16 +31,30 @@ export async function POST(request: Request) {
   const { sessionId, sportType, startedAt, title, points } = parsed.data;
 
   // Idempotently ensure the parent recording activity exists for this user + client_session_id
-  const { data: existingActivity } = await supabase
+  const { data: existingActivity, error: findError } = await supabase
     .from("activities")
     .select("id, status")
     .eq("user_id", user.id)
     .eq("client_session_id", sessionId)
     .maybeSingle();
 
+  if (findError) {
+    return NextResponse.json(
+      { error: `Failed to check activity session: ${findError.message}` },
+      { status: 500 }
+    );
+  }
+
   let activityId: string;
 
   if (existingActivity) {
+    const existingStatus = String(existingActivity.status);
+    if (existingStatus === "completed" || existingStatus === "discarded") {
+      return NextResponse.json(
+        { error: `Cannot append GPS points to a ${existingStatus} activity.` },
+        { status: 409 }
+      );
+    }
     activityId = String(existingActivity.id);
   } else {
     const sportTitle = sportType.charAt(0).toUpperCase() + sportType.slice(1);

@@ -42,6 +42,37 @@ export async function PATCH(request: Request) {
   if (d.privacyDefault !== undefined) updates.privacy_default = d.privacyDefault;
   if (d.privacyZoneMeters !== undefined) updates.privacy_zone_meters = d.privacyZoneMeters;
 
+  if (Object.keys(updates).length === 0) {
+    return NextResponse.json({ error: "No fields provided to update." }, { status: 400 });
+  }
+
+  // Validate restingHeartRate < maxHeartRate against both payload and stored profile
+  if (d.maxHeartRate !== undefined || d.restingHeartRate !== undefined) {
+    const { data: current } = await supabase
+      .from("profiles")
+      .select("max_heart_rate, resting_heart_rate")
+      .eq("id", user.id)
+      .maybeSingle();
+    const effectiveMax =
+      d.maxHeartRate !== undefined
+        ? d.maxHeartRate
+        : current?.max_heart_rate !== null && current?.max_heart_rate !== undefined
+          ? Number(current.max_heart_rate)
+          : null;
+    const effectiveRest =
+      d.restingHeartRate !== undefined
+        ? d.restingHeartRate
+        : current?.resting_heart_rate !== null && current?.resting_heart_rate !== undefined
+          ? Number(current.resting_heart_rate)
+          : null;
+    if (effectiveMax !== null && effectiveRest !== null && effectiveRest >= effectiveMax) {
+      return NextResponse.json(
+        { error: "Resting heart rate must be lower than max heart rate." },
+        { status: 400 }
+      );
+    }
+  }
+
   const { data, error } = await supabase
     .from("profiles")
     .update(updates)

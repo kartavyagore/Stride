@@ -10,8 +10,23 @@ const saveRouteSchema = z.object({
   source: z.enum(["drawn", "ai_generated", "activity_converted"]).default("drawn"),
   distanceMeters: z.number().finite().min(0),
   estimatedDurationSec: z.number().int().min(0),
-  waypoints: z.array(z.object({ lat: z.number(), lng: z.number(), label: z.string().optional() })).max(200),
-  geometry: z.array(z.tuple([z.number(), z.number()])).max(5000),
+  waypoints: z
+    .array(
+      z.object({
+        lat: z.number().finite().min(-90).max(90),
+        lng: z.number().finite().min(-180).max(180),
+        label: z.string().max(120).optional(),
+      })
+    )
+    .max(200),
+  geometry: z
+    .array(
+      z.tuple([
+        z.number().finite().min(-180).max(180), // lng
+        z.number().finite().min(-90).max(90), // lat
+      ])
+    )
+    .max(5000),
   summaryPolyline: z.string().nullable().optional(),
   turnNotes: z.array(z.object({ instruction: z.string(), distanceMeters: z.number() })).max(80).default([]),
   isPublic: z.boolean().default(false),

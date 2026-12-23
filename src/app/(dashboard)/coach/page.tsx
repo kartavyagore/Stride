@@ -1,5 +1,7 @@
 import { CoachChat } from "@/components/ai/coach-chat";
-import { isAiConfigured } from "@/lib/env";
+import { isAiConfigured, isSupabaseConfigured } from "@/lib/env";
+import { getAuthenticatedUser } from "@/lib/supabase/server";
+import { getUserProfile } from "@/services/profile";
 
 export const metadata = {
   title: "AI Fitness Coach",
@@ -12,6 +14,15 @@ export default async function CoachPage({
 }) {
   const { activityId } = await searchParams;
   const aiConfigured = isAiConfigured();
+  let unit: "km" | "mi" = "km";
+
+  if (isSupabaseConfigured()) {
+    const { user } = await getAuthenticatedUser();
+    if (user) {
+      const profile = await getUserProfile(user.id);
+      if (profile?.preferredUnit) unit = profile.preferredUnit;
+    }
+  }
 
   return (
     <div className="mx-auto max-w-4xl space-y-5">
@@ -28,7 +39,7 @@ export default async function CoachPage({
         </p>
       </div>
 
-      <CoachChat aiConfigured={aiConfigured} initialActivityId={activityId} />
+      <CoachChat aiConfigured={aiConfigured} initialActivityId={activityId} unit={unit} />
     </div>
   );
 }

@@ -1,10 +1,17 @@
+import { buildDeterministicDebrief } from "@/features/ai-coach/debrief";
+import {
+  computeGradeAdjustedPace,
+  computeHeartRateMetrics,
+} from "@/features/analytics/sports-science";
 import {
   computeActivityMetrics,
   decodePolyline,
   encodePolyline,
+  haversineDistanceMeters,
   trimRouteForPrivacy,
 } from "@/features/gps/engine";
 import { fetchAllActivityPointRows } from "@/features/gps/pagination";
+import { fetchActivityWeather } from "@/features/weather/open-meteo";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import type {
   ActivityDetail,
@@ -131,6 +138,10 @@ function mapSplitRow(row: Record<string, unknown>): ActivitySplit {
   };
 }
 
+function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
 export async function listUserActivities(
   userId: string,
   options: {
@@ -145,13 +156,22 @@ export async function listUserActivities(
   const supabase = await createSupabaseServerClient();
   if (!supabase) return [];
 
+  const safeLimit =
+    options.limit !== undefined && Number.isFinite(options.limit)
+      ? Math.min(1000, Math.max(1, Math.floor(options.limit)))
+      : 50;
+  const safeOffset =
+    options.offset !== undefined && Number.isFinite(options.offset)
+      ? Math.max(0, Math.floor(options.offset))
+      : 0;
+
   let query = supabase
     .from("activities")
     .select("*")
     .eq("user_id", userId)
     .neq("status", "discarded")
     .order("started_at", { ascending: false })
-    .range(options.offset ?? 0, (options.offset ?? 0) + (options.limit ?? 50) - 1);
+    .range(safeOffset, safeOffset + safeLimit - 1);
 
   if (options.sportType) {
     query = query.eq("sport_type", options.sportType);
@@ -163,12 +183,74 @@ export async function listUserActivities(
     query = query.lte("started_at", options.toIso);
   }
   if (options.search) {
-    query = query.ilike("title", `%${options.search}%`);
+    query = query.ilike("title", `%${escapeLikePattern(options.search)}%`);
   }
 
   const { data, error } = await query;
-  if (error || !data) return [];
+  if (error) {
+    console.error("[listUserActivities] query failed:", error.message);
+    return [];
+  }
+  if (!data) return [];
   return data.map((row) => mapActivityRow(row as Record<string, unknown>));
+}
+
+/**
+ * Paginates through ALL non-discarded activities matching optional filters so
+ * analytics, goals, and AI Coach tools never silently truncate at 200-300 rows.
+ */
+export async function listAllUserActivities(
+  userId: string,
+  options: {
+    sportType?: SportType;
+    fromIso?: string;
+    toIso?: string;
+    includeRecording?: boolean;
+    maxRows?: number;
+  } = {}
+): Promise<ActivitySummary[]> {
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) return [];
+
+  const pageSize = 1000;
+  const maxRows = options.maxRows ?? 10_000;
+  const all: ActivitySummary[] = [];
+
+  for (let offset = 0; offset < maxRows; offset += pageSize) {
+    const end = Math.min(offset + pageSize - 1, maxRows - 1);
+    let query = supabase
+      .from("activities")
+      .select("*")
+      .eq("user_id", userId)
+      .neq("status", "discarded");
+
+    if (!options.includeRecording) {
+      query = query.neq("status", "recording");
+    }
+    if (options.sportType) {
+      query = query.eq("sport_type", options.sportType);
+    }
+    if (options.fromIso) {
+      query = query.gte("started_at", options.fromIso);
+    }
+    if (options.toIso) {
+      query = query.lte("started_at", options.toIso);
+    }
+
+    const { data, error } = await query
+      .order("started_at", { ascending: false })
+      .range(offset, end);
+
+    if (error) {
+      console.error("[listAllUserActivities] query failed:", error.message);
+      break;
+    }
+    if (!data || data.length === 0) break;
+    all.push(...data.map((row) => mapActivityRow(row as Record<string, unknown>)));
+    if (data.length < pageSize) break;
+  }
+
+  return all;
 }
 
 export async function getActivityDetail(
@@ -199,17 +281,26 @@ export async function getActivityDetail(
   const summary = mapActivityRow(row as Record<string, unknown>);
   const isOwner = summary.userId === viewerUserId;
 
-  // Fetch owner profile independently (with safe fallback)
+  // Fetch owner profile independently (fail-closed for non-owner privacy zone)
   let privacyZoneMeters = 200;
+  let ownerProfileLoaded = false;
+  let ownerWeightKg: number | null = null;
   try {
-    const { data: profileRow } = await supabase
+    const { data: profileRow, error: profileErr } = await supabase
       .from("profiles")
-      .select("id, username, display_name, avatar_url, privacy_zone_meters")
+      .select("id, username, display_name, avatar_url, privacy_zone_meters, weight_kg")
       .eq("id", summary.userId)
       .maybeSingle();
 
-    if (profileRow) {
+    if (profileErr) {
+      console.error("[getActivityDetail] profile query failed:", profileErr.message);
+    } else if (profileRow) {
+      ownerProfileLoaded = true;
       privacyZoneMeters = Number(profileRow.privacy_zone_meters ?? 200);
+      ownerWeightKg =
+        profileRow.weight_kg !== null && profileRow.weight_kg !== undefined
+          ? Number(profileRow.weight_kg)
+          : null;
       summary.author = {
         id: String(profileRow.id),
         username: String(profileRow.username),
@@ -217,8 +308,8 @@ export async function getActivityDetail(
         avatarUrl: profileRow.avatar_url ? String(profileRow.avatar_url) : null,
       };
     }
-  } catch {
-    // Non-fatal fallback
+  } catch (err) {
+    console.error("[getActivityDetail] profile lookup error:", err);
   }
 
   const { data: splitRows } = await supabase
@@ -233,7 +324,14 @@ export async function getActivityDetail(
   let privacyTrimmed = false;
 
   if (isOwner) {
-    const { rows: pointRows } = await fetchAllActivityPointRows(supabase, activityId);
+    const { rows: pointRows, error: pointsError } = await fetchAllActivityPointRows(
+      supabase,
+      activityId,
+      { userId: viewerUserId }
+    );
+    if (pointsError) {
+      console.error("[getActivityDetail] points query failed:", pointsError.message, activityId);
+    }
     points = pointRows.map((r) =>
       mapPointRow(r, summary.clientSessionId)
     );
@@ -245,6 +343,7 @@ export async function getActivityDetail(
       (summary.status === "recording" || summary.status === "interrupted" || summary.pointCount === 0)
     ) {
       const liveMetrics = computeActivityMetrics(points, summary.sportType, {
+        userWeightKg: ownerWeightKg,
         pausedTimeSec: summary.pausedTimeSec,
         wasInterrupted: summary.status === "interrupted",
       });
@@ -272,12 +371,17 @@ export async function getActivityDetail(
       }
     }
   } else if (summary.summaryPolyline) {
-    // Non-owner views ALWAYS receive privacy-trimmed route geometry (never raw owner points)
-    const decoded = decodePolyline(summary.summaryPolyline);
-    const trimmed = trimRouteForPrivacy(decoded, privacyZoneMeters);
-    privacyTrimmed = trimmed.trimmed;
-    summary.summaryPolyline =
-      trimmed.coords.length >= 2 ? encodePolyline(trimmed.coords) : null;
+    // Non-owner views fail-closed: hide route geometry if owner privacy zone couldn't be loaded
+    if (!ownerProfileLoaded) {
+      summary.summaryPolyline = null;
+      privacyTrimmed = true;
+    } else {
+      const decoded = decodePolyline(summary.summaryPolyline);
+      const trimmed = trimRouteForPrivacy(decoded, privacyZoneMeters);
+      privacyTrimmed = trimmed.trimmed;
+      summary.summaryPolyline =
+        trimmed.coords.length >= 2 ? encodePolyline(trimmed.coords) : null;
+    }
   }
 
   // Load likes and comments independently so a failure never hides the activity
@@ -375,7 +479,78 @@ export async function listPersonalRecords(userId: string): Promise<PersonalRecor
 }
 
 /**
+ * Computes the true fastest elapsed time (seconds) for a contiguous rolling
+ * segment of `targetMeters` from accepted GPS points, respecting pauses
+ * (`segmentIndex`) and >25s GPS gaps. Returns null if no contiguous run covers `targetMeters`.
+ */
+export function computeFastestSegmentTimeSec(
+  points: GpsPoint[],
+  targetMeters: number
+): number | null {
+  if (!Number.isFinite(targetMeters) || targetMeters <= 0) return null;
+  const accepted = points
+    .filter((p) => !p.isFilteredOut)
+    .sort((a, b) => a.seq - b.seq);
+  if (accepted.length < 2) return null;
+
+  // Build contiguous sub-tracks broken by segmentIndex or >25s gaps
+  const tracks: Array<Array<{ cumDist: number; cumTime: number }>> = [];
+  let cur: Array<{ cumDist: number; cumTime: number }> = [{ cumDist: 0, cumTime: 0 }];
+
+  for (let i = 1; i < accepted.length; i++) {
+    const prev = accepted[i - 1];
+    const curr = accepted[i];
+    const dtSec = (curr.timestampMs - prev.timestampMs) / 1000;
+    if (curr.segmentIndex !== prev.segmentIndex || dtSec <= 0 || dtSec > 25) {
+      if (cur.length >= 2) tracks.push(cur);
+      cur = [{ cumDist: 0, cumTime: 0 }];
+      continue;
+    }
+    const d = haversineDistanceMeters(prev.lat, prev.lng, curr.lat, curr.lng);
+    const last = cur[cur.length - 1];
+    cur.push({ cumDist: last.cumDist + d, cumTime: last.cumTime + dtSec });
+  }
+  if (cur.length >= 2) tracks.push(cur);
+
+  let bestSec: number | null = null;
+  for (const track of tracks) {
+    if (track[track.length - 1].cumDist < targetMeters) continue;
+
+    // Two-pointer scan with linear interpolation at segment end distance
+    let j = 1;
+    for (let i = 0; i < track.length - 1; i++) {
+      const start = track[i];
+      const goalDist = start.cumDist + targetMeters;
+      while (j < track.length && track[j].cumDist < goalDist) {
+        j += 1;
+      }
+      if (j >= track.length) break;
+      const p0 = track[j - 1];
+      const p1 = track[j];
+      const span = p1.cumDist - p0.cumDist;
+      const frac = span > 0 ? (goalDist - p0.cumDist) / span : 0;
+      const endTime = p0.cumTime + frac * (p1.cumTime - p0.cumTime);
+      const elapsed = endTime - start.cumTime;
+      if (elapsed > 0 && (bestSec === null || elapsed < bestSec)) {
+        bestSec = elapsed;
+      }
+    }
+  }
+
+  return bestSec !== null ? Number(bestSec.toFixed(1)) : null;
+}
+
+const DISTANCE_PR_MILESTONES: Array<{ dist: number; key: PersonalRecord["recordType"] }> = [
+  { dist: 1000, key: "fastest_1km" },
+  { dist: 5000, key: "fastest_5km" },
+  { dist: 10000, key: "fastest_10km" },
+  { dist: 21097.5, key: "fastest_half_marathon" },
+  { dist: 42195, key: "fastest_marathon" },
+];
+
+/**
  * Recomputes and upserts personal records when an activity is completed or imported.
+ * Distance milestones strictly use real contiguous rolling GPS segments when points are provided.
  */
 export async function updatePersonalRecordsForActivity(
   userId: string,
@@ -387,6 +562,7 @@ export async function updatePersonalRecordsForActivity(
     elevationGainM: number;
     avgPaceSecPerKm: number | null;
     startedAt: string;
+    points?: GpsPoint[];
   }
 ) {
   const supabase = await createSupabaseServerClient();
@@ -404,15 +580,18 @@ export async function updatePersonalRecordsForActivity(
       unit: "m",
       lowerIsBetter: false,
     },
-    {
+  ];
+
+  if (Number.isFinite(activity.movingTimeSec) && activity.movingTimeSec > 0) {
+    candidates.push({
       recordType: "longest_duration",
       value: activity.movingTimeSec,
       unit: "s",
       lowerIsBetter: false,
-    },
-  ];
+    });
+  }
 
-  if (activity.elevationGainM > 0) {
+  if (Number.isFinite(activity.elevationGainM) && activity.elevationGainM > 0) {
     candidates.push({
       recordType: "highest_elevation_gain",
       value: activity.elevationGainM,
@@ -421,7 +600,12 @@ export async function updatePersonalRecordsForActivity(
     });
   }
 
-  if (activity.avgPaceSecPerKm && activity.distanceMeters >= 1000) {
+  if (
+    activity.avgPaceSecPerKm !== null &&
+    Number.isFinite(activity.avgPaceSecPerKm) &&
+    activity.avgPaceSecPerKm > 0 &&
+    activity.distanceMeters >= 1000
+  ) {
     candidates.push({
       recordType: "fastest_avg_pace",
       value: activity.avgPaceSecPerKm,
@@ -430,32 +614,33 @@ export async function updatePersonalRecordsForActivity(
     });
   }
 
-  // Distance milestone PR estimates scaled only when athlete covered full target distance
-  const milestones: Array<{ dist: number; key: PersonalRecord["recordType"] }> = [
-    { dist: 1000, key: "fastest_1km" },
-    { dist: 5000, key: "fastest_5km" },
-    { dist: 10000, key: "fastest_10km" },
-    { dist: 21097.5, key: "fastest_half_marathon" },
-    { dist: 42195, key: "fastest_marathon" },
-  ];
-
-  for (const m of milestones) {
-    if (activity.distanceMeters >= m.dist && activity.movingTimeSec > 0) {
-      const scaledTime = activity.movingTimeSec * (m.dist / activity.distanceMeters);
-      candidates.push({
-        recordType: m.key,
-        value: Number(scaledTime.toFixed(1)),
-        unit: "s",
-        lowerIsBetter: true,
-      });
+  // True fastest contiguous rolling segment PRs when GPS points are available
+  if (activity.points && activity.points.length >= 2) {
+    for (const m of DISTANCE_PR_MILESTONES) {
+      if (activity.distanceMeters >= m.dist) {
+        const fastest = computeFastestSegmentTimeSec(activity.points, m.dist);
+        if (fastest !== null && fastest > 0) {
+          candidates.push({
+            recordType: m.key,
+            value: fastest,
+            unit: "s",
+            lowerIsBetter: true,
+          });
+        }
+      }
     }
   }
 
-  const { data: existing } = await supabase
+  const { data: existing, error: existErr } = await supabase
     .from("personal_records")
     .select("record_type, value_numeric")
     .eq("user_id", userId)
     .eq("sport_type", activity.sportType);
+
+  if (existErr) {
+    console.error("[updatePersonalRecordsForActivity] fetch failed:", existErr.message);
+    return;
+  }
 
   const existingMap = new Map<string, number>();
   for (const row of existing ?? []) {
@@ -483,14 +668,121 @@ export async function updatePersonalRecordsForActivity(
   }
 
   if (upserts.length > 0) {
-    await supabase
+    const { error: upsertErr } = await supabase
       .from("personal_records")
       .upsert(upserts, { onConflict: "user_id,sport_type,record_type" });
+    if (upsertErr) {
+      console.error("[updatePersonalRecordsForActivity] upsert failed:", upsertErr.message);
+    }
   }
 }
 
 /**
- * Persists a freshly imported GPX/TCX activity with full computed metrics, splits, and PRs.
+ * Recomputes all personal records for a user+sport from scratch across all
+ * remaining completed activities. Called when an activity is deleted or its
+ * sport_type is edited so stale/bogus PRs are cleared.
+ */
+export async function recomputePersonalRecordsForSport(
+  userId: string,
+  sportType: SportType
+) {
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) return;
+
+  // Delete existing records for this sport first, then rebuild from completed activities
+  const { data: activities, error } = await supabase
+    .from("activities")
+    .select(
+      "id, client_session_id, distance_meters, moving_time_sec, elevation_gain_m, avg_pace_sec_per_km, started_at"
+    )
+    .eq("user_id", userId)
+    .eq("sport_type", sportType)
+    .eq("status", "completed")
+    .gte("distance_meters", 100);
+
+  if (error) {
+    console.error("[recomputePersonalRecordsForSport] query failed:", error.message);
+    return;
+  }
+
+  const best = new Map<
+    PersonalRecord["recordType"],
+    { value: number; unit: string; activityId: string; achievedAt: string }
+  >();
+
+  const consider = (
+    key: PersonalRecord["recordType"],
+    value: number,
+    unit: string,
+    lowerIsBetter: boolean,
+    activityId: string,
+    achievedAt: string
+  ) => {
+    if (!Number.isFinite(value) || value <= 0) return;
+    const prev = best.get(key);
+    if (!prev || (lowerIsBetter ? value < prev.value : value > prev.value)) {
+      best.set(key, { value, unit, activityId, achievedAt });
+    }
+  };
+
+  for (const row of activities ?? []) {
+    const id = String(row.id);
+    const dist = Number(row.distance_meters ?? 0);
+    const moving = Number(row.moving_time_sec ?? 0);
+    const elev = Number(row.elevation_gain_m ?? 0);
+    const pace =
+      row.avg_pace_sec_per_km !== null && row.avg_pace_sec_per_km !== undefined
+        ? Number(row.avg_pace_sec_per_km)
+        : null;
+    const startedAt = String(row.started_at);
+
+    consider("longest_distance", dist, "m", false, id, startedAt);
+    consider("longest_duration", moving, "s", false, id, startedAt);
+    consider("highest_elevation_gain", elev, "m", false, id, startedAt);
+    if (pace !== null && dist >= 1000) {
+      consider("fastest_avg_pace", pace, "sec/km", true, id, startedAt);
+    }
+
+    if (dist >= 1000) {
+      const { rows: pointRows } = await fetchAllActivityPointRows(supabase, id, { userId });
+      const pts = pointRows.map((r) => mapPointRow(r, String(row.client_session_id)));
+      for (const m of DISTANCE_PR_MILESTONES) {
+        if (dist >= m.dist) {
+          const fastest = computeFastestSegmentTimeSec(pts, m.dist);
+          if (fastest !== null) {
+            consider(m.key, fastest, "s", true, id, startedAt);
+          }
+        }
+      }
+    }
+  }
+
+  await supabase
+    .from("personal_records")
+    .delete()
+    .eq("user_id", userId)
+    .eq("sport_type", sportType);
+
+  if (best.size > 0) {
+    const rows = Array.from(best.entries()).map(([recordType, info]) => ({
+      user_id: userId,
+      activity_id: info.activityId,
+      sport_type: sportType,
+      record_type: recordType,
+      value_numeric: info.value,
+      unit: info.unit,
+      achieved_at: info.achievedAt,
+      updated_at: new Date().toISOString(),
+    }));
+    await supabase
+      .from("personal_records")
+      .upsert(rows, { onConflict: "user_id,sport_type,record_type" });
+  }
+}
+
+/**
+ * Persists a freshly imported GPX/TCX/FIT activity with full computed metrics,
+ * sports-science enrichments, weather, debrief, splits, and PRs.
  */
 export async function saveImportedActivity(params: {
   userId: string;
@@ -502,6 +794,8 @@ export async function saveImportedActivity(params: {
   points: GpsPoint[];
   sessionId: string;
   userWeightKg?: number | null;
+  maxHeartRate?: number | null;
+  restingHeartRate?: number | null;
 }) {
   const supabase = await createSupabaseServerClient();
   if (!supabase) throw new Error("Supabase is not configured.");
@@ -514,6 +808,29 @@ export async function saveImportedActivity(params: {
     params.points.length > 0
       ? params.points[params.points.length - 1].recordedAt
       : params.startedAt;
+
+  const gapSecPerKm = computeGradeAdjustedPace(params.points);
+  const hrMetrics = computeHeartRateMetrics(params.points, {
+    maxHr: params.maxHeartRate ?? undefined,
+    restingHr: params.restingHeartRate ?? undefined,
+  });
+  const firstAccepted = params.points.find((p) => !p.isFilteredOut);
+  const weather = firstAccepted
+    ? await fetchActivityWeather(firstAccepted.lat, firstAccepted.lng, params.startedAt)
+    : null;
+  const debrief = buildDeterministicDebrief({
+    sportType: params.sportType,
+    distanceMeters: metrics.distanceMeters,
+    movingTimeSec: metrics.movingTimeSec,
+    avgPaceSecPerKm: metrics.avgPaceSecPerKm,
+    splits: metrics.splits,
+    elevationGainM: metrics.elevationGainM,
+    avgHeartRate: metrics.avgHeartRate,
+    cardiacDriftPct: hrMetrics?.cardiacDriftPct ?? null,
+    rpe: null,
+    weather,
+    missingDataNotes: metrics.missingDataNotes,
+  });
 
   const { data: activity, error } = await supabase
     .from("activities")
@@ -547,6 +864,13 @@ export async function saveImportedActivity(params: {
       filtered_point_count: metrics.filteredPointCount,
       gps_quality_score: metrics.gpsQualityScore,
       missing_data_notes: metrics.missingDataNotes,
+      weather_data: weather,
+      ai_debrief: debrief,
+      grade_adjusted_pace_sec_per_km: gapSecPerKm,
+      trimp_load: hrMetrics?.trimpLoad ?? null,
+      hr_zone_seconds: hrMetrics?.zones ?? null,
+      aerobic_efficiency: hrMetrics?.aerobicEfficiency ?? null,
+      cardiac_drift_pct: hrMetrics?.cardiacDriftPct ?? null,
     })
     .select("*")
     .single();
@@ -555,7 +879,7 @@ export async function saveImportedActivity(params: {
     throw new Error(error?.message || "Failed to save imported activity.");
   }
 
-  // Insert points in chunks of 500 to stay well within payload limits
+  // Insert points in chunks of 500 and fail cleanly if any chunk errors
   const CHUNK = 500;
   for (let i = 0; i < params.points.length; i += CHUNK) {
     const slice = params.points.slice(i, i + CHUNK).map((p) => ({
@@ -577,13 +901,17 @@ export async function saveImportedActivity(params: {
       is_filtered_out: p.isFilteredOut,
       filter_reason: p.filterReason,
     }));
-    await supabase
+    const { error: chunkErr } = await supabase
       .from("activity_points")
       .upsert(slice, { onConflict: "activity_id,client_point_id", ignoreDuplicates: true });
+    if (chunkErr) {
+      await supabase.from("activities").delete().eq("id", activity.id).eq("user_id", params.userId);
+      throw new Error(`Failed to store imported GPS points: ${chunkErr.message}`);
+    }
   }
 
   if (metrics.splits.length > 0) {
-    await supabase.from("activity_splits").insert(
+    const { error: splitsErr } = await supabase.from("activity_splits").insert(
       metrics.splits.map((s) => ({
         activity_id: activity.id,
         user_id: params.userId,
@@ -599,6 +927,9 @@ export async function saveImportedActivity(params: {
         end_seq: s.endSeq,
       }))
     );
+    if (splitsErr) {
+      console.error("[saveImportedActivity] splits insert failed:", splitsErr.message);
+    }
   }
 
   await updatePersonalRecordsForActivity(params.userId, {
@@ -609,6 +940,7 @@ export async function saveImportedActivity(params: {
     elevationGainM: metrics.elevationGainM,
     avgPaceSecPerKm: metrics.avgPaceSecPerKm,
     startedAt: params.startedAt,
+    points: params.points,
   });
 
   return mapActivityRow(activity as Record<string, unknown>);

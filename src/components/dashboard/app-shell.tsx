@@ -79,6 +79,20 @@ export function AppShell({
     setPinEnabled(Boolean(userId && hasPinLock(userId)));
   }, [userId, pathname]);
 
+  React.useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobileMenuOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [mobileMenuOpen]);
+
   const handleLockApp = () => {
     window.dispatchEvent(new CustomEvent("stride:pin-lock"));
   };

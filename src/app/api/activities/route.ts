@@ -16,8 +16,19 @@ export async function GET(request: Request) {
   const search = searchParams.get("q") || undefined;
   const fromIso = searchParams.get("from") || undefined;
   const toIso = searchParams.get("to") || undefined;
-  const limit = Math.min(100, Math.max(1, Number(searchParams.get("limit") || 50)));
-  const offset = Math.max(0, Number(searchParams.get("offset") || 0));
+
+  const limitRaw = searchParams.get("limit");
+  const offsetRaw = searchParams.get("offset");
+  const parsedLimit = limitRaw === null || limitRaw === "" ? 50 : Number(limitRaw);
+  const parsedOffset = offsetRaw === null || offsetRaw === "" ? 0 : Number(offsetRaw);
+  if (!Number.isFinite(parsedLimit) || !Number.isInteger(parsedLimit) || parsedLimit < 1) {
+    return NextResponse.json({ error: "Invalid limit parameter." }, { status: 400 });
+  }
+  if (!Number.isFinite(parsedOffset) || !Number.isInteger(parsedOffset) || parsedOffset < 0) {
+    return NextResponse.json({ error: "Invalid offset parameter." }, { status: 400 });
+  }
+  const limit = Math.min(100, parsedLimit);
+  const offset = parsedOffset;
 
   const activities = await listUserActivities(user.id, {
     sportType: sportParam && VALID_SPORTS.has(sportParam) ? sportParam : undefined,

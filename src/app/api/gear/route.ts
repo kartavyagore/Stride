@@ -37,14 +37,7 @@ export async function POST(request: Request) {
     );
   }
 
-  if (parsed.data.isDefault) {
-    await supabase
-      .from("gear_items")
-      .update({ is_default: false })
-      .eq("user_id", user.id)
-      .eq("category", parsed.data.category);
-  }
-
+  // Insert first so a validation/DB error never leaves the user with zero default gear
   const { data, error } = await supabase
     .from("gear_items")
     .insert({
@@ -61,6 +54,18 @@ export async function POST(request: Request) {
 
   if (error) {
     return NextResponse.json({ error: error.message }, { status: 400 });
+  }
+
+  if (parsed.data.isDefault) {
+    const { error: clearErr } = await supabase
+      .from("gear_items")
+      .update({ is_default: false })
+      .eq("user_id", user.id)
+      .eq("category", parsed.data.category)
+      .neq("id", data.id);
+    if (clearErr) {
+      console.error("[POST /api/gear] failed to clear previous default:", clearErr.message);
+    }
   }
 
   return NextResponse.json({ gear: data }, { status: 201 });

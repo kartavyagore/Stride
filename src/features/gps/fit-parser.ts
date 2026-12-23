@@ -43,6 +43,23 @@ export function parseFitBuffer(
   const sportType = mapFitSport(sessionMesg.sport ?? sessionMesg.subSport);
   const rawRecords = (messages.recordMesgs ?? []) as Array<Record<string, unknown>>;
 
+  // Collect timer pause/stop timestamps from FIT eventMesgs so pauses bump segmentIndex
+  const rawEvents = (messages.eventMesgs ?? []) as Array<Record<string, unknown>>;
+  const pauseEventTimes: number[] = [];
+  for (const ev of rawEvents) {
+    const evName = String(ev.event ?? "").toLowerCase();
+    const evType = String(ev.eventType ?? "").toLowerCase();
+    if (evName === "timer" && (evType === "stop" || evType === "stopall" || evType === "stop_all")) {
+      const t = ev.timestamp;
+      const ms =
+        t instanceof Date ? t.getTime() : typeof t === "string" || typeof t === "number" ? Date.parse(String(t)) : NaN;
+      if (Number.isFinite(ms)) pauseEventTimes.push(ms);
+    }
+  }
+  pauseEventTimes.sort((a, b) => a - b);
+  let pauseCursor = 0;
+  let segmentIndex = 0;
+
   const points: GpsPoint[] = [];
   let seq = 0;
   let prevAccepted: {
@@ -56,12 +73,21 @@ export function parseFitBuffer(
   for (const rec of rawRecords) {
     const posLat = rec.positionLat;
     const posLng = rec.positionLong;
-    if (typeof posLat !== "number" || typeof posLng !== "number") continue;
+    if (
+      typeof posLat !== "number" ||
+      typeof posLng !== "number" ||
+      !Number.isFinite(posLat) ||
+      !Number.isFinite(posLng)
+    ) {
+      continue;
+    }
 
-    // Some FIT decoders return semicircles; detect and convert to degrees
-    const lat = Math.abs(posLat) > 90 ? posLat * SEMICIRCLE_TO_DEG : posLat;
-    const lng = Math.abs(posLng) > 180 ? posLng * SEMICIRCLE_TO_DEG : posLng;
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    // @garmin/fitsdk always returns positionLat/positionLong as sint32 semicircles
+    const lat = posLat * SEMICIRCLE_TO_DEG;
+    const lng = posLng * SEMICIRCLE_TO_DEG;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      continue;
+    }
 
     const rawTime = rec.timestamp;
     const timestampMs =
@@ -72,29 +98,47 @@ export function parseFitBuffer(
           : NaN;
     if (!Number.isFinite(timestampMs)) continue;
 
+    // Advance segmentIndex whenever a timer stop event occurred between previous and current record
+    let crossedPause = false;
+    while (pauseCursor < pauseEventTimes.length && pauseEventTimes[pauseCursor] <= timestampMs) {
+      if (prevAccepted && pauseEventTimes[pauseCursor] >= prevAccepted.timestampMs) {
+        crossedPause = true;
+      }
+      pauseCursor += 1;
+    }
+    if (crossedPause) {
+      segmentIndex += 1;
+    }
+
     const alt =
-      typeof rec.enhancedAltitude === "number"
+      typeof rec.enhancedAltitude === "number" && Number.isFinite(rec.enhancedAltitude)
         ? rec.enhancedAltitude
-        : typeof rec.altitude === "number"
+        : typeof rec.altitude === "number" && Number.isFinite(rec.altitude)
           ? rec.altitude
           : null;
     const speed =
-      typeof rec.enhancedSpeed === "number"
+      typeof rec.enhancedSpeed === "number" && Number.isFinite(rec.enhancedSpeed)
         ? rec.enhancedSpeed
-        : typeof rec.speed === "number"
+        : typeof rec.speed === "number" && Number.isFinite(rec.speed)
           ? rec.speed
           : null;
     const hr =
-      typeof rec.heartRate === "number" && rec.heartRate >= 30 && rec.heartRate <= 240
+      typeof rec.heartRate === "number" &&
+      Number.isFinite(rec.heartRate) &&
+      rec.heartRate >= 30 &&
+      rec.heartRate <= 240
         ? Math.round(rec.heartRate)
         : null;
     const cadence =
-      typeof rec.cadence === "number" && rec.cadence >= 0 && rec.cadence <= 300
+      typeof rec.cadence === "number" &&
+      Number.isFinite(rec.cadence) &&
+      rec.cadence >= 0 &&
+      rec.cadence <= 300
         ? Math.round(rec.cadence)
         : null;
 
     const decision = evaluateGpsPoint(
-      { lat, lng, timestampMs, accuracyM: null, segmentIndex: 0 },
+      { lat, lng, timestampMs, accuracyM: null, segmentIndex },
       prevAccepted,
       sportType,
       { minDisplacementMeters: 0.5 }
@@ -104,15 +148,15 @@ export function parseFitBuffer(
       clientPointId: `${fallbackSessionId}-pt-${seq}`,
       sessionId: fallbackSessionId,
       seq,
-      segmentIndex: 0,
+      segmentIndex,
       recordedAt: new Date(timestampMs).toISOString(),
       timestampMs,
       lat,
       lng,
-      altitudeM: alt !== null && Number.isFinite(alt) ? Number(alt.toFixed(1)) : null,
+      altitudeM: alt !== null ? Number(alt.toFixed(1)) : null,
       accuracyM: null,
       altitudeAccuracyM: null,
-      speedMps: speed !== null && Number.isFinite(speed) ? Number(speed.toFixed(2)) : decision.impliedSpeedMps,
+      speedMps: speed !== null && speed >= 0 ? Number(speed.toFixed(2)) : decision.impliedSpeedMps,
       headingDeg: null,
       heartRate: hr,
       cadence,
@@ -121,7 +165,7 @@ export function parseFitBuffer(
     });
 
     if (decision.accepted) {
-      prevAccepted = { lat, lng, timestampMs, accuracyM: null, segmentIndex: 0 };
+      prevAccepted = { lat, lng, timestampMs, accuracyM: null, segmentIndex };
     }
     seq += 1;
   }
@@ -130,11 +174,12 @@ export function parseFitBuffer(
     throw new Error("FIT file decoded successfully, but contained no GPS track records.");
   }
 
+  const firstAccepted = points.find((p) => !p.isFilteredOut) ?? points[0];
   const label = sportType.charAt(0).toUpperCase() + sportType.slice(1);
   return {
-    title: `Imported ${label} (${points[0].recordedAt.slice(0, 10)})`,
+    title: `Imported ${label} (${firstAccepted.recordedAt.slice(0, 10)})`,
     sportType,
-    startedAt: points[0].recordedAt,
+    startedAt: firstAccepted.recordedAt,
     source: "fit_import",
     points,
   };

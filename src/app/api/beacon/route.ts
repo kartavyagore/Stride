@@ -27,12 +27,14 @@ export async function POST(request: Request) {
   const d = parsed.data;
   const expiresAt = new Date(Date.now() + 6 * 3600 * 1000).toISOString();
 
-  const { data: existing } = await supabase
+  const { data: existing, error: findErr } = await supabase
     .from("live_beacons")
     .select("id, token")
     .eq("user_id", user.id)
     .eq("session_id", d.sessionId)
     .maybeSingle();
+
+  if (findErr) return NextResponse.json({ error: findErr.message }, { status: 500 });
 
   if (existing) {
     const { error } = await supabase
@@ -90,11 +92,12 @@ export async function DELETE(request: Request) {
     return NextResponse.json({ error: "sessionId is required." }, { status: 400 });
   }
 
-  await supabase
+  const { error } = await supabase
     .from("live_beacons")
     .update({ is_active: false, last_updated_at: new Date().toISOString() })
     .eq("user_id", user.id)
     .eq("session_id", sessionId);
 
+  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
   return NextResponse.json({ ok: true });
 }

@@ -33,12 +33,20 @@ export function announceSplitCue(params: {
   enabled: boolean;
 }) {
   const unitWord = params.unit === "mi" ? "mile" : "kilometer";
-  const paceStr = formatPace(params.paceSecPerKm, params.unit).replace(":", " minutes ");
-  const hrPart = params.heartRate ? `. Heart rate ${params.heartRate} beats per minute.` : ".";
-  speakCue(
-    `${unitWord} ${params.splitNumber} complete. Pace ${paceStr} seconds per ${unitWord}${hrPart}`,
-    params.enabled
-  );
+  const formattedPace = formatPace(params.paceSecPerKm, params.unit);
+  let pacePart = "";
+  if (formattedPace && formattedPace !== "--:--") {
+    const [minsStr, secsStr] = formattedPace.split(":");
+    const mins = Number.parseInt(minsStr ?? "0", 10);
+    const secs = Number.parseInt(secsStr ?? "0", 10);
+    const minWord = mins === 1 ? "minute" : "minutes";
+    const secWord = secs === 1 ? "second" : "seconds";
+    const spokenPace =
+      secs > 0 ? `${mins} ${minWord} ${secs} ${secWord}` : `${mins} ${minWord}`;
+    pacePart = ` Pace ${spokenPace} per ${unitWord}.`;
+  }
+  const hrPart = params.heartRate ? ` Heart rate ${params.heartRate} beats per minute.` : "";
+  speakCue(`${unitWord} ${params.splitNumber} complete.${pacePart}${hrPart}`, params.enabled);
 }
 
 export function announceIntervalCue(params: {

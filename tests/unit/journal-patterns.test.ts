@@ -114,7 +114,7 @@ describe("Voice-Note Micro-Diary Pattern Finder", () => {
     expect(breeze).toBeDefined();
     expect(breeze!.sampleCount).toBe(2);
     expect(breeze!.paceDeltaSecPerKm).toBeLessThan(0); // faster than overall ~727s/km average!
-    expect(breeze!.summary).toContain("faster than your average");
+    expect(breeze!.summary).toContain("faster than your sport avg");
     expect(breeze!.tone).toBe("positive");
   });
 });

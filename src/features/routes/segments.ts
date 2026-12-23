@@ -125,9 +125,11 @@ export function detectPersonalSegments(
   return clusters
     .filter((c) => c.members.length >= minEfforts)
     .map((c) => {
-      const sortedByDate = [...c.members].sort(
-        (a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt)
-      );
+      const sortedByDate = [...c.members].sort((a, b) => {
+        const ta = Date.parse(a.startedAt);
+        const tb = Date.parse(b.startedAt);
+        return (Number.isFinite(ta) ? ta : 0) - (Number.isFinite(tb) ? tb : 0);
+      });
       const validPaces = sortedByDate.filter((m) => m.avgPaceSecPerKm && m.avgPaceSecPerKm > 0);
       const best =
         validPaces.length > 0
@@ -222,16 +224,48 @@ export function computeGhostPacerState(params: {
 
   const ratio = Math.min(1, Math.max(0, activeTimeSec / ghostTotalMovingTimeSec));
   const ghostDistanceMeters = ghostTotalDistanceMeters * ratio;
-  const idx = Math.min(
-    ghostGeometry.length - 1,
-    Math.round(ratio * (ghostGeometry.length - 1))
-  );
+
+  // Interpolate ghost position by cumulative geodesic distance along the polyline
+  const cumDist: number[] = [0];
+  let totalGeomDist = 0;
+  for (let i = 1; i < ghostGeometry.length; i++) {
+    const seg = haversineDistanceMeters(
+      ghostGeometry[i - 1][1],
+      ghostGeometry[i - 1][0],
+      ghostGeometry[i][1],
+      ghostGeometry[i][0]
+    );
+    totalGeomDist += seg;
+    cumDist.push(totalGeomDist);
+  }
+
+  let ghostPosition: [number, number];
+  if (totalGeomDist <= 0 || ratio <= 0) {
+    ghostPosition = ghostGeometry[0];
+  } else if (ratio >= 1) {
+    ghostPosition = ghostGeometry[ghostGeometry.length - 1];
+  } else {
+    const targetGeomDist = totalGeomDist * ratio;
+    let lo = 0;
+    let hi = cumDist.length - 1;
+    while (lo < hi - 1) {
+      const mid = (lo + hi) >> 1;
+      if (cumDist[mid] <= targetGeomDist) lo = mid;
+      else hi = mid;
+    }
+    const segLen = cumDist[hi] - cumDist[lo];
+    const t = segLen > 0 ? Math.max(0, Math.min(1, (targetGeomDist - cumDist[lo]) / segLen)) : 0;
+    const [aLng, aLat] = ghostGeometry[lo];
+    const [bLng, bLat] = ghostGeometry[hi];
+    ghostPosition = [aLng + (bLng - aLng) * t, aLat + (bLat - aLat) * t];
+  }
+
   const deltaMeters = Math.round(currentDistanceMeters - ghostDistanceMeters);
   const avgGhostSpeed = ghostTotalDistanceMeters / ghostTotalMovingTimeSec;
   const deltaSeconds = avgGhostSpeed > 0.1 ? Math.round(deltaMeters / avgGhostSpeed) : 0;
 
   return {
-    ghostPosition: ghostGeometry[idx],
+    ghostPosition,
     ghostDistanceMeters: Math.round(ghostDistanceMeters),
     deltaMeters,
     deltaSeconds,

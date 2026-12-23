@@ -59,14 +59,18 @@ export class GpsKalmanFilter {
   }
 
   private toMeters(lat: number, lng: number): [number, number] {
-    const x = (lng - this.refLng) * METERS_PER_DEG_LAT * this.cosRefLat;
+    // Wrap delta longitude to [-180, 180] for antimeridian safety
+    const rawDLng = lng - this.refLng;
+    const dLng = ((((rawDLng + 180) % 360) + 360) % 360) - 180;
+    const x = dLng * METERS_PER_DEG_LAT * this.cosRefLat;
     const y = (lat - this.refLat) * METERS_PER_DEG_LAT;
     return [x, y];
   }
 
   private toLatLng(x: number, y: number): { lat: number; lng: number } {
-    const lat = this.refLat + y / METERS_PER_DEG_LAT;
-    const lng = this.refLng + x / (METERS_PER_DEG_LAT * Math.max(0.01, this.cosRefLat));
+    const lat = Math.max(-90, Math.min(90, this.refLat + y / METERS_PER_DEG_LAT));
+    const rawLng = this.refLng + x / (METERS_PER_DEG_LAT * Math.max(0.01, this.cosRefLat));
+    const lng = ((((rawLng + 180) % 360) + 360) % 360) - 180;
     return { lat, lng };
   }
 
@@ -96,7 +100,24 @@ export class GpsKalmanFilter {
     accuracyMeters: number | null,
     timestampMs: number
   ): KalmanResult {
-    const acc = Math.max(1, accuracyMeters ?? 10);
+    const acc =
+      accuracyMeters !== null && Number.isFinite(accuracyMeters) && accuracyMeters > 0
+        ? Math.max(1, accuracyMeters)
+        : 10;
+
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || !Number.isFinite(timestampMs)) {
+      if (this.initialized) {
+        const coords = this.toLatLng(this.px, this.py);
+        const avgPosVar = (this.P[0] + this.P[5]) * 0.5;
+        return {
+          lat: coords.lat,
+          lng: coords.lng,
+          varianceMeters: Math.sqrt(Math.max(1, avgPosVar)),
+          speedMps: Math.hypot(this.vx, this.vy),
+        };
+      }
+      return { lat: 0, lng: 0, varianceMeters: acc, speedMps: 0 };
+    }
 
     if (!this.initialized) {
       this.initialize(lat, lng, acc, timestampMs);
@@ -212,16 +233,46 @@ export class GpsKalmanFilter {
     this.vx += K[2][0] * ix + K[2][1] * iy;
     this.vy += K[3][0] * ix + K[3][1] * iy;
 
-    // P = (I - K * H) * P
+    // Joseph-form covariance update: P = (I - K*H) * P * (I - K*H)^T + K * R * K^T
+    // Preserves symmetry and positive semi-definiteness over very long sessions.
+    const P = this.P;
+    // I - K*H (4x4), where H = [[1,0,0,0],[0,1,0,0]]
+    const A = [
+      1 - K[0][0], -K[0][1], 0, 0,
+      -K[1][0], 1 - K[1][1], 0, 0,
+      -K[2][0], -K[2][1], 1, 0,
+      -K[3][0], -K[3][1], 0, 1,
+    ];
+    // AP = A * P
+    const AP = new Array<number>(16).fill(0);
+    for (let i = 0; i < 4; i++) {
+      for (let j = 0; j < 4; j++) {
+        let sum = 0;
+        for (let k = 0; k < 4; k++) {
+          sum += A[i * 4 + k] * P[k * 4 + j];
+        }
+        AP[i * 4 + j] = sum;
+      }
+    }
+    // nextP = AP * A^T + K * R * K^T (with R = r * I_2)
     const nextP = new Array<number>(16).fill(0);
-    for (let row = 0; row < 4; row++) {
-      const kr0 = K[row][0];
-      const kr1 = K[row][1];
-      for (let col = 0; col < 4; col++) {
-        nextP[row * 4 + col] =
-          this.P[row * 4 + col] -
-          kr0 * this.P[0 * 4 + col] -
-          kr1 * this.P[1 * 4 + col];
+    for (let i = 0; i < 4; i++) {
+      for (let j = 0; j < 4; j++) {
+        let sum = 0;
+        for (let k = 0; k < 4; k++) {
+          sum += AP[i * 4 + k] * A[j * 4 + k];
+        }
+        sum += r * (K[i][0] * K[j][0] + K[i][1] * K[j][1]);
+        nextP[i * 4 + j] = sum;
+      }
+    }
+    // Symmetrize & guard non-negative diagonals
+    for (let i = 0; i < 4; i++) {
+      nextP[i * 4 + i] = Math.max(0, nextP[i * 4 + i]);
+      for (let j = i + 1; j < 4; j++) {
+        const avg = 0.5 * (nextP[i * 4 + j] + nextP[j * 4 + i]);
+        nextP[i * 4 + j] = avg;
+        nextP[j * 4 + i] = avg;
       }
     }
     this.P = nextP;

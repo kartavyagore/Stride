@@ -6,7 +6,10 @@ import type { GpsPoint, TrackingSessionSnapshot } from "@/types/domain";
 export interface LocalGpsPoint extends GpsPoint {
   id?: number;
   synced: boolean;
+  /** Numeric mirror of `synced` (0 = unsynced, 1 = synced) because booleans are invalid IndexedDB index keys. */
+  syncedNum: 0 | 1;
   syncAttempts: number;
+  deadLetterReason?: string | null;
 }
 
 class StrideLocalDatabase extends Dexie {
@@ -19,6 +22,20 @@ class StrideLocalDatabase extends Dexie {
       sessions: "sessionId, status, lastActiveAtMs",
       points: "++id, &clientPointId, sessionId, [sessionId+seq], [sessionId+synced], synced",
     });
+    this.version(2)
+      .stores({
+        sessions: "sessionId, status, lastActiveAtMs",
+        points: "++id, &clientPointId, sessionId, [sessionId+seq], [sessionId+syncedNum], syncedNum",
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table("points")
+          .toCollection()
+          .modify((p: Partial<LocalGpsPoint>) => {
+            p.syncedNum = p.synced ? 1 : 0;
+            if (typeof p.syncAttempts !== "number") p.syncAttempts = 0;
+          });
+      });
   }
 }
 
@@ -53,7 +70,9 @@ export async function appendLocalGpsPoint(point: GpsPoint): Promise<void> {
   const record: LocalGpsPoint = {
     ...point,
     synced: false,
+    syncedNum: 0,
     syncAttempts: 0,
+    deadLetterReason: null,
   };
   await db.points.put(record);
 }
@@ -71,12 +90,10 @@ export async function getUnsyncedPoints(
   const db = getLocalGpsDb();
   if (!db) return [];
   const pts = await db.points
-    .where("sessionId")
-    .equals(sessionId)
-    .filter((p) => !p.synced)
-    .limit(limit)
-    .toArray();
-  return pts.sort((a, b) => a.seq - b.seq);
+    .where("[sessionId+syncedNum]")
+    .equals([sessionId, 0])
+    .sortBy("seq");
+  return pts.slice(0, limit);
 }
 
 export async function markPointsSynced(clientPointIds: string[]): Promise<void> {
@@ -85,20 +102,39 @@ export async function markPointsSynced(clientPointIds: string[]): Promise<void> 
   await db.points
     .where("clientPointId")
     .anyOf(clientPointIds)
-    .modify({ synced: true });
+    .modify({ synced: true, syncedNum: 1 });
+}
+
+export async function incrementSyncAttempts(clientPointIds: string[]): Promise<void> {
+  const db = getLocalGpsDb();
+  if (!db || clientPointIds.length === 0) return;
+  await db.points
+    .where("clientPointId")
+    .anyOf(clientPointIds)
+    .modify((p) => {
+      p.syncAttempts = (typeof p.syncAttempts === "number" ? p.syncAttempts : 0) + 1;
+    });
+}
+
+export async function markPointsDeadLettered(
+  clientPointIds: string[],
+  reason = "invalid_payload"
+): Promise<void> {
+  const db = getLocalGpsDb();
+  if (!db || clientPointIds.length === 0) return;
+  await db.points
+    .where("clientPointId")
+    .anyOf(clientPointIds)
+    .modify({ synced: true, syncedNum: 1, deadLetterReason: reason });
 }
 
 export async function countUnsyncedPoints(sessionId?: string): Promise<number> {
   const db = getLocalGpsDb();
   if (!db) return 0;
   if (sessionId) {
-    return db.points
-      .where("sessionId")
-      .equals(sessionId)
-      .filter((p) => !p.synced)
-      .count();
+    return db.points.where("[sessionId+syncedNum]").equals([sessionId, 0]).count();
   }
-  return db.points.filter((p) => !p.synced).count();
+  return db.points.where("syncedNum").equals(0).count();
 }
 
 export async function deleteLocalSession(sessionId: string): Promise<void> {

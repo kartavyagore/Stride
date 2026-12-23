@@ -97,14 +97,15 @@ export function ActivityDetailView({
     const step = Math.max(1, Math.floor(pts.length / 80));
     const sampled = [];
     for (let i = 0; i < pts.length; i += step) {
+      const alt = pts[i].altitudeM!;
       sampled.push({
         idx: i,
         label: pts[i].recordedAt.slice(11, 16),
-        altitude: Math.round(pts[i].altitudeM!),
+        altitude: unit === "mi" ? Math.round(alt / 0.3048) : Math.round(alt),
       });
     }
     return sampled;
-  }, [activity.points]);
+  }, [activity.points, unit]);
 
   // Route Replay & 3D Flyover state
   const [replayPlaying, setReplayPlaying] = React.useState(false);
@@ -123,22 +124,26 @@ export function ActivityDetailView({
     const timer = window.setInterval(() => {
       setReplayIndex((prev) => {
         const next = (prev ?? 0) + stepSize;
-        if (next >= coords.length - 1) {
-          setReplayPlaying(false);
-          return coords.length - 1;
-        }
-        return next;
+        return next >= coords.length - 1 ? coords.length - 1 : next;
       });
     }, 80);
     return () => window.clearInterval(timer);
   }, [replayPlaying, coords.length]);
 
+  React.useEffect(() => {
+    if (replayPlaying && coords.length >= 2 && replayIndex !== null && replayIndex >= coords.length - 1) {
+      setReplayPlaying(false);
+    }
+  }, [replayPlaying, replayIndex, coords.length]);
+
   // Social Likes & Comments state
   const [liked, setLiked] = React.useState(Boolean(activity.likedByMe));
   const [likeCount, setLikeCount] = React.useState(activity.likeCount ?? 0);
+  const [togglingLike, setTogglingLike] = React.useState(false);
   const [comments, setComments] = React.useState<ActivityComment[]>(activity.comments ?? []);
   const [commentText, setCommentText] = React.useState("");
   const [postingComment, setPostingComment] = React.useState(false);
+  const [deletingActivity, setDeletingActivity] = React.useState(false);
 
   // Weather, GAP & Auto Post-Activity Debrief state
   const [weather, setWeather] = React.useState(activity.weatherData ?? null);
@@ -177,19 +182,27 @@ export function ActivityDetailView({
   }, [activity.hrZoneSeconds]);
 
   const handleToggleLike = async () => {
-    const res = await fetch(`/api/social/activities/${activity.id}/like`, { method: "POST" });
-    if (!res.ok) {
-      toast.error("Unable to update like.");
-      return;
+    if (togglingLike) return;
+    setTogglingLike(true);
+    try {
+      const res = await fetch(`/api/social/activities/${activity.id}/like`, { method: "POST" });
+      if (!res.ok) {
+        toast.error("Unable to update like.");
+        return;
+      }
+      const data = await res.json();
+      setLiked(data.liked);
+      setLikeCount((c) => (data.liked ? c + 1 : Math.max(0, c - 1)));
+    } catch {
+      toast.error("Network error while updating like.");
+    } finally {
+      setTogglingLike(false);
     }
-    const data = await res.json();
-    setLiked(data.liked);
-    setLikeCount((c) => (data.liked ? c + 1 : Math.max(0, c - 1)));
   };
 
   const handlePostComment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!commentText.trim()) return;
+    if (!commentText.trim() || postingComment) return;
     setPostingComment(true);
     try {
       const res = await fetch(`/api/social/activities/${activity.id}/comments`, {
@@ -204,22 +217,32 @@ export function ActivityDetailView({
       }
       setComments((prev) => [...prev, data.comment]);
       setCommentText("");
+    } catch {
+      toast.error("Network error while posting comment.");
     } finally {
       setPostingComment(false);
     }
   };
 
   const handleDelete = async () => {
+    if (deletingActivity) return;
     if (!window.confirm("Delete this activity permanently? All GPS points and splits will be removed.")) {
       return;
     }
-    const res = await fetch(`/api/activities/${activity.id}`, { method: "DELETE" });
-    if (res.ok) {
-      toast.success("Activity deleted.");
-      router.push("/activities");
-      router.refresh();
-    } else {
-      toast.error("Failed to delete activity.");
+    setDeletingActivity(true);
+    try {
+      const res = await fetch(`/api/activities/${activity.id}`, { method: "DELETE" });
+      if (res.ok) {
+        toast.success("Activity deleted.");
+        router.push("/activities");
+        router.refresh();
+      } else {
+        toast.error("Failed to delete activity.");
+      }
+    } catch {
+      toast.error("Network error while deleting activity.");
+    } finally {
+      setDeletingActivity(false);
     }
   };
 
@@ -304,10 +327,11 @@ export function ActivityDetailView({
                   variant="ghost"
                   size="sm"
                   onClick={handleDelete}
+                  disabled={deletingActivity}
                   className="text-red-400 hover:bg-destructive/10 hover:text-red-300"
                 >
                   <Trash2 className="h-4 w-4" />
-                  Delete
+                  {deletingActivity ? "Deleting..." : "Delete"}
                 </Button>
               </>
             )}
@@ -359,7 +383,9 @@ export function ActivityDetailView({
             {debrief?.headline || "Post-Activity Debrief & Environment"}
           </CardTitle>
           <div className="flex items-center gap-2">
-            {activity.rpe && <Badge variant="warning">RPE {activity.rpe}/10</Badge>}
+            {activity.rpe != null && activity.rpe > 0 && (
+              <Badge variant="warning">RPE {activity.rpe}/10</Badge>
+            )}
             {activity.trimpLoad ? <Badge variant="info">TRIMP {activity.trimpLoad}</Badge> : null}
             {isOwner && (
               <Button
@@ -379,9 +405,23 @@ export function ActivityDetailView({
             <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-surface px-3 py-2 text-foreground/90">
               <CloudSun className="h-4 w-4 text-warning" />
               <span className="font-semibold">{weather.condition}</span>
-              {weather.temperatureC !== null && <span>{weather.temperatureC}°C</span>}
+              {weather.temperatureC !== null && (
+                <span>
+                  {unit === "mi"
+                    ? `${Math.round((weather.temperatureC * 9) / 5 + 32)}°F`
+                    : `${weather.temperatureC}°C`}
+                </span>
+              )}
               {weather.humidityPct !== null && <span>· {weather.humidityPct}% RH</span>}
-              {weather.windSpeedKmh !== null && <span>· {weather.windSpeedKmh} km/h wind</span>}
+              {weather.windSpeedKmh !== null && (
+                <span>
+                  ·{" "}
+                  {unit === "mi"
+                    ? `${(weather.windSpeedKmh / 1.609344).toFixed(1)} mph`
+                    : `${weather.windSpeedKmh} km/h`}{" "}
+                  wind
+                </span>
+              )}
               {weather.usAqi !== null && <span>· US AQI {weather.usAqi}</span>}
               <span className="ml-auto text-[10px] text-muted-foreground">Open-Meteo</span>
             </div>
@@ -519,7 +559,7 @@ export function ActivityDetailView({
                 <table className="w-full text-left text-xs tabular-nums">
                   <thead className="border-b border-border text-[10px] uppercase tracking-wider text-muted-foreground">
                     <tr>
-                      <th className="py-2 pr-3">KM</th>
+                      <th className="py-2 pr-3">{unit === "mi" ? "Split" : "KM"}</th>
                       <th className="py-2 pr-3">Dist</th>
                       <th className="py-2 pr-3">Pace</th>
                       <th className="py-2 pr-3">Elev</th>
@@ -540,7 +580,7 @@ export function ActivityDetailView({
                         </td>
                         <td className="py-2.5 pr-3 text-muted-foreground">
                           {s.elevationDeltaM > 0 ? "+" : ""}
-                          {Math.round(s.elevationDeltaM)} m
+                          {formatElevation(s.elevationDeltaM, unit)}
                         </td>
                         <td className="py-2.5 text-muted-foreground">
                           {formatDuration(s.movingTimeSec || s.elapsedTimeSec)}
@@ -575,7 +615,7 @@ export function ActivityDetailView({
                     </defs>
                     <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
                     <XAxis dataKey="label" stroke="#64748B" fontSize={11} />
-                    <YAxis stroke="#64748B" fontSize={11} unit="m" />
+                    <YAxis stroke="#64748B" fontSize={11} unit={unit === "mi" ? "ft" : "m"} />
                     <Tooltip
                       contentStyle={{
                         backgroundColor: "#141D2F",
@@ -657,7 +697,7 @@ export function ActivityDetailView({
                 label: "Altitude Range",
                 value:
                   activity.minAltitudeM !== null && activity.maxAltitudeM !== null
-                    ? `${Math.round(activity.minAltitudeM)}–${Math.round(activity.maxAltitudeM)} m`
+                    ? `${formatElevation(activity.minAltitudeM, unit)} – ${formatElevation(activity.maxAltitudeM, unit)}`
                     : "—",
                 tag: "Measured",
               },
@@ -749,7 +789,10 @@ export function ActivityDetailView({
                     : "Phone GPS altitude used"}
                 </p>
                 <p className="mt-0.5 text-[10px] text-muted-foreground">
-                  Raw GPS: +{formatElevation(activity.aiDebrief.gpsEnrichment.rawElevationGainM, unit)}
+                  Raw GPS:{" "}
+                  {activity.aiDebrief.gpsEnrichment.rawElevationGainM !== null
+                    ? `+${formatElevation(activity.aiDebrief.gpsEnrichment.rawElevationGainM, unit)}`
+                    : "—"}
                   {activity.aiDebrief.gpsEnrichment.demProvider ? " · Open-Meteo DEM" : ""}
                 </p>
               </div>
@@ -845,7 +888,7 @@ export function ActivityDetailView({
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart
                     data={activity.splits.map((s) => ({
-                      split: `KM ${s.splitNumber}`,
+                      split: unit === "mi" ? `S${s.splitNumber}` : `KM ${s.splitNumber}`,
                       paceMin: s.avgPaceSecPerKm
                         ? Number(((s.avgPaceSecPerKm * (unit === "mi" ? 1.609344 : 1)) / 60).toFixed(2))
                         : 0,
@@ -909,6 +952,7 @@ export function ActivityDetailView({
             variant={liked ? "default" : "secondary"}
             size="sm"
             onClick={handleToggleLike}
+            disabled={togglingLike}
           >
             <Heart className={`h-4 w-4 ${liked ? "fill-current" : ""}`} />
             {likeCount}

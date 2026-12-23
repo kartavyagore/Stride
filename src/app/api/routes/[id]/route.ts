@@ -20,6 +20,7 @@ export async function GET(
     .from("saved_routes")
     .select("*")
     .eq("id", id)
+    .or(`user_id.eq.${user.id},is_public.eq.true`)
     .maybeSingle();
 
   if (error || !data) {
@@ -41,12 +42,15 @@ export async function DELETE(
     return NextResponse.json({ error: "Invalid route ID." }, { status: 400 });
   }
 
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from("saved_routes")
     .delete()
     .eq("id", id)
-    .eq("user_id", user.id);
+    .eq("user_id", user.id)
+    .select("id")
+    .maybeSingle();
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  if (!data) return NextResponse.json({ error: "Route not found." }, { status: 404 });
   return NextResponse.json({ ok: true });
 }

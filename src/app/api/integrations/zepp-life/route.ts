@@ -47,16 +47,20 @@ export async function POST(request: Request) {
     );
   }
 
-  // Merge non-null fields cleanly into health_metrics_daily (limit latest 365 days per import)
-  const slice = parsed.records.slice(0, 365);
+  // Batch upsert ALL parsed rows in chunks (no silent 365-day drop, no swallowed errors)
+  const CHUNK_SIZE = 100;
   let importedCount = 0;
+  const failedChunks: string[] = [];
+  const nowIso = new Date().toISOString();
 
-  for (const r of slice) {
+  // Group records by exact column signature so batch upsert never overwrites omitted columns with NULL
+  const groups = new Map<string, Array<Record<string, unknown>>>();
+  for (const r of parsed.records) {
     const patch: Record<string, unknown> = {
       user_id: user.id,
       metric_date: r.metricDate,
       source: "zepp_life",
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
     };
     if (r.steps !== undefined) patch.steps = r.steps;
     if (r.distanceMeters !== undefined) patch.distance_meters = r.distanceMeters;
@@ -68,28 +72,58 @@ export async function POST(request: Request) {
     if (r.lightSleepMin !== undefined) patch.light_sleep_min = r.lightSleepMin;
     if (r.awakeMin !== undefined) patch.awake_min = r.awakeMin;
 
-    const { error } = await supabase
-      .from("health_metrics_daily")
-      .upsert(patch, { onConflict: "user_id,metric_date" });
-
-    if (!error) importedCount += 1;
+    const sig = Object.keys(patch).sort().join("|");
+    const list = groups.get(sig) ?? [];
+    list.push(patch);
+    groups.set(sig, list);
   }
 
-  await supabase.from("health_integrations").upsert(
+  for (const rows of groups.values()) {
+    for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
+      const chunk = rows.slice(i, i + CHUNK_SIZE);
+      const { error } = await supabase
+        .from("health_metrics_daily")
+        .upsert(chunk, { onConflict: "user_id,metric_date" });
+      if (error) {
+        failedChunks.push(error.message);
+      } else {
+        importedCount += chunk.length;
+      }
+    }
+  }
+
+  if (importedCount === 0 && failedChunks.length > 0) {
+    return NextResponse.json(
+      { error: `Failed to import Zepp Life records: ${failedChunks[0]}` },
+      { status: 500 }
+    );
+  }
+
+  const { error: intErr } = await supabase.from("health_integrations").upsert(
     {
       user_id: user.id,
       provider: "zepp_life",
       status: "manual_import",
-      last_synced_at: new Date().toISOString(),
-      metadata: { lastType: parsed.type, lastRows: importedCount },
+      last_synced_at: nowIso,
+      metadata: {
+        lastType: parsed.type,
+        lastRows: importedCount,
+        totalParsedRows: parsed.records.length,
+        failedChunks: failedChunks.length,
+      },
     },
     { onConflict: "user_id,provider" }
   );
+  if (intErr) {
+    console.error("[zepp-life] health_integrations upsert failed:", intErr.message);
+  }
 
   return NextResponse.json({
     ok: true,
     type: parsed.type,
     importedDays: importedCount,
-    latestDate: slice[0].metricDate,
+    totalParsedDays: parsed.records.length,
+    failedCount: parsed.records.length - importedCount,
+    latestDate: parsed.records[0].metricDate,
   });
 }

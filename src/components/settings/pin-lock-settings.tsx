@@ -10,6 +10,7 @@ import { Input, Label } from "@/components/ui/input";
 import {
   clearPinLock,
   hasPinLock,
+  lockPinSession,
   saveNewPinLock,
   validatePinFormat,
   verifyStoredPinLock,
@@ -34,26 +35,39 @@ export function PinLockSettings({ userId }: { userId: string }) {
     setMode("idle");
   };
 
+  const triggerLockout = (message?: string) => {
+    lockPinSession(userId);
+    resetForm();
+    toast.error(message || "Too many wrong PIN attempts. Signing out.");
+    window.dispatchEvent(new CustomEvent("stride:pin-lock"));
+  };
+
   const handleSavePin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (mode === "change") {
-      const check = await verifyStoredPinLock(userId, currentPin);
-      if (!check.ok) {
-        toast.error(check.error || "Current PIN is incorrect.");
-        return;
-      }
-    }
-    if (!validatePinFormat(newPin)) {
-      toast.error("PIN must be exactly 4 digits (0–9).");
-      return;
-    }
-    if (newPin !== confirmPin) {
-      toast.error("PIN confirmation does not match.");
-      return;
-    }
-
+    if (busy) return;
     setBusy(true);
     try {
+      if (mode === "change") {
+        const check = await verifyStoredPinLock(userId, currentPin);
+        if (!check.ok) {
+          setCurrentPin("");
+          if (check.lockedOut) {
+            triggerLockout(check.error);
+            return;
+          }
+          toast.error(check.error || "Current PIN is incorrect.");
+          return;
+        }
+      }
+      if (!validatePinFormat(newPin)) {
+        toast.error("PIN must be exactly 4 digits (0–9).");
+        return;
+      }
+      if (newPin !== confirmPin) {
+        toast.error("PIN confirmation does not match.");
+        return;
+      }
+
       await saveNewPinLock(userId, newPin);
       setEnabled(true);
       resetForm();
@@ -67,10 +81,16 @@ export function PinLockSettings({ userId }: { userId: string }) {
 
   const handleDisablePin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     try {
       const check = await verifyStoredPinLock(userId, currentPin);
       if (!check.ok) {
+        setCurrentPin("");
+        if (check.lockedOut) {
+          triggerLockout(check.error);
+          return;
+        }
         toast.error(check.error || "Current PIN is incorrect.");
         return;
       }

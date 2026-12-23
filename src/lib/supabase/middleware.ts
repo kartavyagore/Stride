@@ -7,6 +7,8 @@ import {
 } from "@/lib/env";
 import {
   getSessionStartCookieOptions,
+  getSessionStartDeleteCookieOptions,
+  isRequestHttps,
   SESSION_MAX_AGE_MS,
   SESSION_START_COOKIE,
   withPersistentSessionCookie,
@@ -31,10 +33,35 @@ const PROTECTED_PREFIXES = [
   "/settings",
 ];
 
+function clearSupabaseCookiesOnResponse(
+  request: NextRequest,
+  response: NextResponse,
+  isHttps: boolean
+) {
+  for (const cookie of request.cookies.getAll()) {
+    if (cookie.name.startsWith("sb-") || cookie.name.includes("auth-token")) {
+      response.cookies.set(
+        cookie.name,
+        "",
+        withPersistentSessionCookie("", { path: "/" }, isHttps)
+      );
+    }
+  }
+}
+
 export async function updateSession(request: NextRequest) {
   let supabaseResponse = NextResponse.next({ request });
 
   if (!isSupabaseConfigured()) {
+    return supabaseResponse;
+  }
+
+  const pathname = request.nextUrl.pathname;
+  const isApiRoute = pathname === "/api" || pathname.startsWith("/api/");
+  const isHttps = isRequestHttps(request);
+
+  // Never intercept /api/* with page redirects even if called directly
+  if (isApiRoute) {
     return supabaseResponse;
   }
 
@@ -55,7 +82,7 @@ export async function updateSession(request: NextRequest) {
             supabaseResponse.cookies.set(
               name,
               value,
-              withPersistentSessionCookie(value, options)
+              withPersistentSessionCookie(value, options, isHttps)
             )
           );
         },
@@ -67,45 +94,68 @@ export async function updateSession(request: NextRequest) {
     data: { user },
   } = await supabase.auth.getUser();
 
-  const pathname = request.nextUrl.pathname;
   const isProtected = PROTECTED_PREFIXES.some(
     (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`)
   );
+  const nextTarget = `${pathname}${request.nextUrl.search}`;
 
-  // Enforce hard 7-day automatic logout since initial login
+  // Enforce hard 7-day automatic logout using BOTH server-authoritative
+  // `user.last_sign_in_at` and the HttpOnly `SESSION_START_COOKIE` clock.
   if (user) {
+    const now = Date.now();
     const rawStarted = request.cookies.get(SESSION_START_COOKIE)?.value;
-    const startedMs = rawStarted ? Number(rawStarted) : NaN;
+    const cookieStartedMs = rawStarted ? Number(rawStarted) : NaN;
+    const serverSignInMs = user.last_sign_in_at ? Date.parse(user.last_sign_in_at) : NaN;
 
-    if (!Number.isFinite(startedMs)) {
-      // Existing session before this upgrade: stamp fresh 7-day clock
-      supabaseResponse.cookies.set(
-        SESSION_START_COOKIE,
-        String(Date.now()),
-        getSessionStartCookieOptions()
-      );
-    } else if (Date.now() - startedMs > SESSION_MAX_AGE_MS) {
-      await supabase.auth.signOut();
+    const cookieExpired = Number.isFinite(cookieStartedMs) && now - cookieStartedMs > SESSION_MAX_AGE_MS;
+    const serverExpired = Number.isFinite(serverSignInMs) && now - serverSignInMs > SESSION_MAX_AGE_MS;
+
+    if (cookieExpired || serverExpired) {
+      await supabase.auth.signOut().catch(() => {});
       const url = request.nextUrl.clone();
       url.pathname = "/login";
+      url.search = "";
       url.searchParams.set("reason", "session_expired");
       if (isProtected) {
-        url.searchParams.set("next", pathname);
+        url.searchParams.set("next", nextTarget);
       }
       const redirectRes = NextResponse.redirect(url);
-      redirectRes.cookies.set(SESSION_START_COOKIE, "", { path: "/", maxAge: 0 });
       supabaseResponse.cookies.getAll().forEach((c) => {
         redirectRes.cookies.set(c);
       });
+      // Always force-clear auth cookies & session clock even if remote signOut() failed
+      clearSupabaseCookiesOnResponse(request, redirectRes, isHttps);
+      redirectRes.cookies.set(
+        SESSION_START_COOKIE,
+        "",
+        getSessionStartDeleteCookieOptions(isHttps)
+      );
       return redirectRes;
+    }
+
+    // Backfill the cookie from server-authoritative last_sign_in_at so deleting the
+    // cookie can NEVER reset or extend the 7-day clock.
+    if (!Number.isFinite(cookieStartedMs)) {
+      const anchorMs = Number.isFinite(serverSignInMs) ? serverSignInMs : now;
+      supabaseResponse.cookies.set(
+        SESSION_START_COOKIE,
+        String(anchorMs),
+        getSessionStartCookieOptions(isHttps)
+      );
     }
   }
 
   if (isProtected && !user) {
     const url = request.nextUrl.clone();
     url.pathname = "/login";
-    url.searchParams.set("next", pathname);
-    return NextResponse.redirect(url);
+    url.search = "";
+    url.searchParams.set("next", nextTarget);
+    const redirectRes = NextResponse.redirect(url);
+    // Preserve any cookie refreshes or deletions emitted by supabase.auth.getUser()
+    supabaseResponse.cookies.getAll().forEach((c) => {
+      redirectRes.cookies.set(c);
+    });
+    return redirectRes;
   }
 
   return supabaseResponse;

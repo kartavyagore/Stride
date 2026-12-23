@@ -44,6 +44,16 @@ export function ActivityList({
   const [view, setView] = React.useState<"list" | "calendar">("list");
   const [sportFilter, setSportFilter] = React.useState<"all" | SportType>("all");
   const [search, setSearch] = React.useState("");
+  const [mountedNow, setMountedNow] = React.useState<Date | null>(null);
+  const [selectedDayKey, setSelectedDayKey] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    setItems(activities);
+  }, [activities]);
+
+  React.useEffect(() => {
+    setMountedNow(new Date());
+  }, []);
 
   const handleDelete = async (e: React.MouseEvent, act: ActivitySummary) => {
     e.preventDefault();
@@ -63,6 +73,8 @@ export function ActivityList({
       setItems((prev) => prev.filter((item) => item.id !== act.id));
       toast.success("Activity deleted.");
       router.refresh();
+    } catch {
+      toast.error("Network error while deleting activity.");
     } finally {
       setDeletingId(null);
     }
@@ -83,19 +95,26 @@ export function ActivityList({
   }, [items, sportFilter, search]);
 
   const calendarDays = React.useMemo(() => {
-    const now = new Date();
-    const start = startOfMonth(now);
-    const end = endOfMonth(now);
+    if (!mountedNow) return null;
+    const start = startOfMonth(mountedNow);
+    const end = endOfMonth(mountedNow);
     const days = eachDayOfInterval({ start, end });
     const byDay = new Map<string, ActivitySummary[]>();
     for (const a of filtered) {
-      const key = format(new Date(a.startedAt), "yyyy-MM-dd");
+      const parsed = new Date(a.startedAt);
+      if (Number.isNaN(parsed.getTime())) continue;
+      const key = format(parsed, "yyyy-MM-dd");
       const arr = byDay.get(key) ?? [];
       arr.push(a);
       byDay.set(key, arr);
     }
-    return { monthLabel: format(now, "MMMM yyyy"), startOffset: getDay(start), days, byDay };
-  }, [filtered]);
+    return {
+      monthLabel: format(mountedNow, "MMMM yyyy"),
+      startOffset: getDay(start),
+      days,
+      byDay,
+    };
+  }, [filtered, mountedNow]);
 
   return (
     <div className="space-y-4">
@@ -235,7 +254,7 @@ export function ActivityList({
                           {formatElevation(act.elevationGainM, unit)}
                         </span>
                       </div>
-                      {act.avgHeartRate && (
+                      {act.avgHeartRate != null && act.avgHeartRate > 0 && (
                         <div>
                           <span className="text-muted-foreground">HR </span>
                           <span className="font-semibold text-primary">
@@ -270,48 +289,112 @@ export function ActivityList({
       ) : (
         <Card>
           <CardContent className="p-4 sm:p-6">
-            <h2 className="mb-4 font-display text-2xl font-bold uppercase text-white">
-              {calendarDays.monthLabel}
-            </h2>
-            <div className="grid grid-cols-7 gap-1.5 text-center text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-              {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((d) => (
-                <div key={d} className="pb-1">
-                  {d}
+            {!calendarDays ? (
+              <div className="py-10 text-center text-xs text-muted-foreground">
+                Loading calendar...
+              </div>
+            ) : (
+              <>
+                <h2 className="mb-4 font-display text-2xl font-bold uppercase text-white">
+                  {calendarDays.monthLabel}
+                </h2>
+                <div className="grid grid-cols-7 gap-1.5 text-center text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((d) => (
+                    <div key={d} className="pb-1">
+                      {d}
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-            <div className="grid grid-cols-7 gap-1.5">
-              {Array.from({ length: calendarDays.startOffset }).map((_, idx) => (
-                <div key={`empty-${idx}`} className="h-14 rounded-lg bg-surface/40" />
-              ))}
-              {calendarDays.days.map((day) => {
-                const key = format(day, "yyyy-MM-dd");
-                const itemsForDay = calendarDays.byDay.get(key) ?? [];
-                const totalMeters = itemsForDay.reduce((s, a) => s + a.distanceMeters, 0);
-                return (
-                  <div
-                    key={key}
-                    className={`flex h-16 flex-col justify-between rounded-lg border p-1.5 text-left ${
-                      itemsForDay.length > 0
-                        ? "border-primary/40 bg-primary/10"
-                        : "border-border bg-surface/60"
-                    }`}
-                  >
-                    <span className="text-[11px] font-medium text-muted-foreground">
-                      {format(day, "d")}
-                    </span>
-                    {itemsForDay.length > 0 && (
-                      <Link
-                        href={`/activities/${itemsForDay[0].id}`}
-                        className="truncate text-[10px] font-bold text-primary tabular-nums"
+                <div className="grid grid-cols-7 gap-1.5">
+                  {Array.from({ length: calendarDays.startOffset }).map((_, idx) => (
+                    <div key={`empty-${idx}`} className="h-16 rounded-lg bg-surface/40" />
+                  ))}
+                  {calendarDays.days.map((day) => {
+                    const key = format(day, "yyyy-MM-dd");
+                    const itemsForDay = calendarDays.byDay.get(key) ?? [];
+                    const totalMeters = itemsForDay.reduce((s, a) => s + a.distanceMeters, 0);
+                    const isSelected = selectedDayKey === key;
+                    return (
+                      <div
+                        key={key}
+                        className={`flex h-16 flex-col justify-between rounded-lg border p-1.5 text-left ${
+                          itemsForDay.length > 0
+                            ? isSelected
+                              ? "border-primary bg-primary/20"
+                              : "border-primary/40 bg-primary/10"
+                            : "border-border bg-surface/60"
+                        }`}
                       >
-                        {formatDistance(totalMeters, unit, 1)}
-                      </Link>
-                    )}
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            {format(day, "d")}
+                          </span>
+                          {itemsForDay.length > 1 && (
+                            <span className="text-[9px] font-bold text-primary">
+                              {itemsForDay.length}×
+                            </span>
+                          )}
+                        </div>
+                        {itemsForDay.length === 1 ? (
+                          <Link
+                            href={`/activities/${itemsForDay[0].id}`}
+                            className="truncate text-[10px] font-bold text-primary tabular-nums"
+                          >
+                            {formatDistance(totalMeters, unit, 1)}
+                          </Link>
+                        ) : itemsForDay.length > 1 ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedDayKey((prev) => (prev === key ? null : key))
+                            }
+                            className="truncate text-left text-[10px] font-bold text-primary tabular-nums hover:underline"
+                          >
+                            {formatDistance(totalMeters, unit, 1)}
+                          </button>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {selectedDayKey && (calendarDays.byDay.get(selectedDayKey)?.length ?? 0) > 1 && (
+                  <div className="mt-4 space-y-2 rounded-xl border border-border-strong bg-surface p-3">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-white">
+                        Workouts on {formatDateShort(`${selectedDayKey}T12:00:00`)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedDayKey(null)}
+                        className="text-muted-foreground hover:text-white"
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <div className="space-y-1.5">
+                      {(calendarDays.byDay.get(selectedDayKey) ?? []).map((act) => (
+                        <Link
+                          key={act.id}
+                          href={`/activities/${act.id}`}
+                          className="flex items-center justify-between rounded-lg border border-border bg-card px-3 py-2 text-xs hover:border-primary/40"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <Badge variant="default" className="text-[10px] uppercase">
+                              {sportLabel(act.sportType)}
+                            </Badge>
+                            <span className="truncate font-medium text-white">{act.title}</span>
+                          </div>
+                          <span className="ml-2 shrink-0 font-semibold text-primary tabular-nums">
+                            {formatDistance(act.distanceMeters, unit)}
+                          </span>
+                        </Link>
+                      ))}
+                    </div>
                   </div>
-                );
-              })}
-            </div>
+                )}
+              </>
+            )}
           </CardContent>
         </Card>
       )}

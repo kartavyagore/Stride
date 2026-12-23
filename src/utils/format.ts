@@ -5,7 +5,7 @@ const M_PER_FT = 0.3048;
 
 export function formatDistance(meters: number, unit: UnitSystem = "km", decimals = 2): string {
   if (!Number.isFinite(meters) || meters <= 0) {
-    return `0.00 ${unit}`;
+    return `${(0).toFixed(decimals)} ${unit}`;
   }
   const value = unit === "mi" ? meters / 1000 / KM_PER_MI : meters / 1000;
   return `${value.toFixed(decimals)} ${unit}`;
@@ -35,10 +35,11 @@ export function formatPace(secPerKm: number | null | undefined, unit: UnitSystem
     return "--:--";
   }
   const scaled = unit === "mi" ? secPerKm * KM_PER_MI : secPerKm;
-  if (scaled > 3600) return "--:--";
+  if (scaled >= 3600) return "--:--";
   const mins = Math.floor(scaled / 60);
   const secs = Math.round(scaled % 60);
   if (secs === 60) {
+    if (mins + 1 >= 60) return "--:--";
     return `${mins + 1}:00`;
   }
   return `${mins}:${String(secs).padStart(2, "0")}`;

@@ -62,6 +62,10 @@ export function isWebBluetoothSupported(): boolean {
  * Parses a standard Bluetooth GATT Heart Rate Measurement packet (0x2A37).
  */
 export function parseHeartRateMeasurement(data: DataView, nowMs = Date.now()): BleHeartRateReading {
+  if (!data || data.byteLength < 2) {
+    throw new RangeError(`Heart Rate packet too short (${data?.byteLength ?? 0} bytes).`);
+  }
+
   const flags = data.getUint8(0);
   const isUint16 = (flags & 0x01) !== 0;
   const sensorContactSupported = (flags & 0x04) !== 0;
@@ -70,10 +74,24 @@ export function parseHeartRateMeasurement(data: DataView, nowMs = Date.now()): B
   const rrPresent = (flags & 0x10) !== 0;
 
   let offset = 1;
+  const hrByteLength = isUint16 ? 2 : 1;
+  if (offset + hrByteLength > data.byteLength) {
+    throw new RangeError(
+      `Heart Rate packet truncated: expected ${hrByteLength} HR byte(s) at offset ${offset}, got ${data.byteLength} total.`
+    );
+  }
   const bpm = isUint16 ? data.getUint16(offset, true) : data.getUint8(offset);
-  offset += isUint16 ? 2 : 1;
+  offset += hrByteLength;
 
   if (energyExpendedPresent) {
+    if (offset + 2 > data.byteLength) {
+      return {
+        bpm,
+        rrIntervalsMs: [],
+        sensorContact: sensorContactSupported ? sensorContactDetected : null,
+        timestampMs: nowMs,
+      };
+    }
     offset += 2;
   }
 
@@ -95,11 +113,15 @@ export function parseHeartRateMeasurement(data: DataView, nowMs = Date.now()): B
   };
 }
 
+const HR_STALE_MS = 15_000;
+
 export class BluetoothHeartRateMonitor {
   private device: BluetoothDeviceLike | null = null;
   private characteristic: BluetoothCharacteristicLike | null = null;
   private onReadingCb: ((reading: BleHeartRateReading) => void) | null = null;
   private onStateCb: ((state: BleSensorState) => void) | null = null;
+  private connectSeq = 0;
+  private staleTimer: ReturnType<typeof setTimeout> | null = null;
   private state: BleSensorState = {
     connected: false,
     deviceName: null,
@@ -109,6 +131,40 @@ export class BluetoothHeartRateMonitor {
     error: null,
   };
 
+  private clearStaleTimer() {
+    if (this.staleTimer !== null) {
+      clearTimeout(this.staleTimer);
+      this.staleTimer = null;
+    }
+  }
+
+  private scheduleStaleExpiry() {
+    this.clearStaleTimer();
+    this.staleTimer = setTimeout(() => {
+      if (this.state.connected && this.state.bpm !== null) {
+        this.emitState({ bpm: null });
+      }
+    }, HR_STALE_MS);
+  }
+
+  private detachHandles(
+    device: BluetoothDeviceLike | null,
+    characteristic: BluetoothCharacteristicLike | null
+  ) {
+    try {
+      characteristic?.removeEventListener(
+        "characteristicvaluechanged",
+        this.handleNotification
+      );
+      device?.removeEventListener("gattserverdisconnected", this.handleDisconnect);
+      if (device?.gatt?.connected) {
+        device.gatt.disconnect();
+      }
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+
   private emitState(patch: Partial<BleSensorState>) {
     this.state = { ...this.state, ...patch };
     this.onStateCb?.(this.state);
@@ -117,18 +173,24 @@ export class BluetoothHeartRateMonitor {
   private handleNotification = (event: Event) => {
     const target = event.target as BluetoothCharacteristicLike | null;
     if (!target?.value) return;
-    const reading = parseHeartRateMeasurement(target.value);
-    if (reading.bpm >= 30 && reading.bpm <= 240) {
-      this.emitState({
-        bpm: reading.bpm,
-        lastUpdatedMs: reading.timestampMs,
-        error: null,
-      });
-      this.onReadingCb?.(reading);
+    try {
+      const reading = parseHeartRateMeasurement(target.value);
+      if (reading.bpm >= 30 && reading.bpm <= 240) {
+        this.emitState({
+          bpm: reading.bpm,
+          lastUpdatedMs: reading.timestampMs,
+          error: null,
+        });
+        this.scheduleStaleExpiry();
+        this.onReadingCb?.(reading);
+      }
+    } catch {
+      // Ignore malformed/truncated BLE notification packets
     }
   };
 
   private handleDisconnect = () => {
+    this.clearStaleTimer();
     this.emitState({
       connected: false,
       bpm: null,
@@ -140,6 +202,13 @@ export class BluetoothHeartRateMonitor {
     onReading: (reading: BleHeartRateReading) => void,
     onState: (state: BleSensorState) => void
   ): Promise<BleSensorState> {
+    const seq = ++this.connectSeq;
+    // Tear down any previous connection/listeners before reconnecting
+    this.clearStaleTimer();
+    this.detachHandles(this.device, this.characteristic);
+    this.device = null;
+    this.characteristic = null;
+
     this.onReadingCb = onReading;
     this.onStateCb = onState;
 
@@ -149,6 +218,9 @@ export class BluetoothHeartRateMonitor {
       this.emitState({ connected: false, error: msg });
       return this.state;
     }
+
+    let localDevice: BluetoothDeviceLike | null = null;
+    let localChar: BluetoothCharacteristicLike | null = null;
 
     try {
       const bt = (
@@ -175,6 +247,13 @@ export class BluetoothHeartRateMonitor {
         optionalServices: [HEART_RATE_SERVICE, BATTERY_SERVICE],
       });
 
+      // Abort cleanly if disconnect() or a newer connect() started while awaiting pairing
+      if (seq !== this.connectSeq) {
+        this.detachHandles(device, null);
+        return this.state;
+      }
+
+      localDevice = device;
       this.device = device;
       device.addEventListener("gattserverdisconnected", this.handleDisconnect);
 
@@ -183,12 +262,27 @@ export class BluetoothHeartRateMonitor {
       }
 
       const server = await device.gatt.connect();
+      if (seq !== this.connectSeq) {
+        this.detachHandles(localDevice, null);
+        return this.state;
+      }
+
       const hrService = await server.getPrimaryService(HEART_RATE_SERVICE);
       const hrChar = await hrService.getCharacteristic(HEART_RATE_MEASUREMENT);
-      this.characteristic = hrChar;
+      if (seq !== this.connectSeq) {
+        this.detachHandles(localDevice, null);
+        return this.state;
+      }
 
+      localChar = hrChar;
+      this.characteristic = hrChar;
       hrChar.addEventListener("characteristicvaluechanged", this.handleNotification);
       await hrChar.startNotifications();
+
+      if (seq !== this.connectSeq) {
+        this.detachHandles(localDevice, localChar);
+        return this.state;
+      }
 
       // Best-effort battery read (Mi Band 3 exposes 0x180F/0x2A19 on most firmware)
       let batteryPct: number | null = null;
@@ -196,9 +290,16 @@ export class BluetoothHeartRateMonitor {
         const batService = await server.getPrimaryService(BATTERY_SERVICE);
         const batChar = await batService.getCharacteristic(BATTERY_LEVEL_CHAR);
         const batVal = await batChar.readValue();
-        batteryPct = batVal.getUint8(0);
+        if (batVal.byteLength >= 1) {
+          batteryPct = batVal.getUint8(0);
+        }
       } catch {
         // Optional battery service not exposed by all straps
+      }
+
+      if (seq !== this.connectSeq) {
+        this.detachHandles(localDevice, localChar);
+        return this.state;
       }
 
       this.emitState({
@@ -210,30 +311,26 @@ export class BluetoothHeartRateMonitor {
 
       return this.state;
     } catch (err) {
-      const message =
-        err instanceof Error
-          ? err.name === "NotFoundError"
-            ? "Pairing cancelled or no Heart Rate sensor found. On Mi Band 3, enable Discoverable / Activity Heart Rate Sharing inside Zepp Life."
-            : err.message
-          : "Bluetooth pairing failed.";
-      this.emitState({ connected: false, error: message });
+      this.detachHandles(localDevice, localChar);
+      if (seq === this.connectSeq) {
+        this.device = null;
+        this.characteristic = null;
+        const message =
+          err instanceof Error
+            ? err.name === "NotFoundError"
+              ? "Pairing cancelled or no Heart Rate sensor found. On Mi Band 3, enable Discoverable / Activity Heart Rate Sharing inside Zepp Life."
+              : err.message
+            : "Bluetooth pairing failed.";
+        this.emitState({ connected: false, error: message });
+      }
       return this.state;
     }
   }
 
   disconnect() {
-    try {
-      this.characteristic?.removeEventListener(
-        "characteristicvaluechanged",
-        this.handleNotification
-      );
-      this.device?.removeEventListener("gattserverdisconnected", this.handleDisconnect);
-      if (this.device?.gatt?.connected) {
-        this.device.gatt.disconnect();
-      }
-    } catch {
-      // ignore
-    }
+    this.connectSeq += 1;
+    this.clearStaleTimer();
+    this.detachHandles(this.device, this.characteristic);
     this.device = null;
     this.characteristic = null;
     this.emitState({

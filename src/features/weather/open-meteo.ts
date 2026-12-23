@@ -35,18 +35,33 @@ export async function fetchActivityWeather(
   startedAtIso: string
 ): Promise<WeatherSnapshot | null> {
   try {
+    if (
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      lat < -90 ||
+      lat > 90 ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      return null;
+    }
+
     const dt = new Date(startedAtIso);
     if (Number.isNaN(dt.getTime())) return null;
 
-    const dateStr = dt.toISOString().slice(0, 10);
-    const hourUtc = dt.getUTCHours();
+    // Round to nearest UTC hour rather than flooring (e.g., 10:55 UTC -> 11:00 UTC)
+    const roundedMs = Math.round(dt.getTime() / 3_600_000) * 3_600_000;
+    const roundedDt = new Date(roundedMs);
+    const dateStr = roundedDt.toISOString().slice(0, 10);
+    const hourUtc = roundedDt.getUTCHours();
     const ageDays = (Date.now() - dt.getTime()) / 86_400_000;
 
-    // Choose archive endpoint for activities older than 2 days, forecast for recent
-    const weatherBase =
-      ageDays > 2
-        ? "https://archive-api.open-meteo.com/v1/archive"
-        : "https://api.open-meteo.com/v1/forecast";
+    // Open-Meteo ERA5 archive lags ~5 days; use forecast endpoint (supports past_days)
+    // for activities within the last 7 days to avoid all-null responses.
+    const useArchive = ageDays > 7;
+    const weatherBase = useArchive
+      ? "https://archive-api.open-meteo.com/v1/archive"
+      : "https://api.open-meteo.com/v1/forecast";
 
     const weatherUrl =
       `${weatherBase}?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}` +

@@ -1,7 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 const PAGE_SIZE = 1000;
-const DEFAULT_MAX_ROWS = 50_000;
+const DEFAULT_MAX_ROWS = 250_000;
 
 /**
  * Fetches all GPS rows for an activity using `.range()` pagination so
@@ -15,6 +15,7 @@ export async function fetchAllActivityPointRows(
 ): Promise<{ rows: Array<Record<string, unknown>>; error: { message: string } | null }> {
   const maxRows = options.maxRows ?? DEFAULT_MAX_ROWS;
   const rows: Array<Record<string, unknown>> = [];
+  let hitCap = false;
 
   for (let offset = 0; offset < maxRows; offset += PAGE_SIZE) {
     const end = Math.min(offset + PAGE_SIZE - 1, maxRows - 1);
@@ -41,6 +42,13 @@ export async function fetchAllActivityPointRows(
     if (data.length < PAGE_SIZE) {
       break;
     }
+    if (end >= maxRows - 1) {
+      hitCap = true;
+    }
+  }
+
+  if (hitCap) {
+    console.warn(`[gps/pagination] Reached maxRows=${maxRows} for activity ${activityId}; additional rows were not loaded.`);
   }
 
   return { rows, error: null };

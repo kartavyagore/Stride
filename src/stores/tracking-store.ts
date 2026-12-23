@@ -2,7 +2,11 @@
 
 import { create } from "zustand";
 import type { GpsPoint, SportType, TrackingSessionSnapshot } from "@/types/domain";
-import { computeActivityMetrics } from "@/features/gps/engine";
+import {
+  computeActivityMetrics,
+  GPS_GAP_THRESHOLD_SEC,
+  MOVING_SPEED_THRESHOLD_MPS,
+} from "@/features/gps/engine";
 
 export type TrackingUiStatus = "idle" | "acquiring" | "recording" | "paused" | "interrupted" | "finishing";
 export type GpsSignalStatus = "unknown" | "searching" | "strong" | "moderate" | "weak" | "denied" | "error";
@@ -26,6 +30,9 @@ interface TrackingState {
   activeTimeSec: number;
   pausedTimeSec: number;
   movingTimeSec: number;
+  rawMovingSec: number;
+  elevationAnchorAltM: number | null;
+  elevationAnchorSeg: number | null;
   currentPaceSecPerKm: number | null;
   avgPaceSecPerKm: number | null;
   currentSpeedMps: number;
@@ -33,6 +40,7 @@ interface TrackingState {
   accuracyM: number | null;
   filteredCount: number;
   unsyncedCount: number;
+  localWriteVersion: number;
   isOnline: boolean;
   syncStatus: "idle" | "syncing" | "synced" | "error";
   syncError: string | null;
@@ -42,7 +50,12 @@ interface TrackingState {
   setSportType: (sport: SportType) => void;
   setOnline: (online: boolean) => void;
   setGpsStatus: (status: GpsSignalStatus, error?: string | null) => void;
-  setSyncState: (state: "idle" | "syncing" | "synced" | "error", unsyncedCount: number, error?: string | null) => void;
+  setSyncState: (
+    state: "idle" | "syncing" | "synced" | "error",
+    unsyncedCount: number,
+    error?: string | null,
+    expectedWriteVersion?: number
+  ) => void;
   setVisibilityWarning: (visible: boolean) => void;
   startSession: (sessionId: string, sportType: SportType, nowMs: number) => void;
   pauseSession: (nowMs: number) => void;
@@ -78,6 +91,9 @@ const initialState = {
   activeTimeSec: 0,
   pausedTimeSec: 0,
   movingTimeSec: 0,
+  rawMovingSec: 0,
+  elevationAnchorAltM: null as number | null,
+  elevationAnchorSeg: null as number | null,
   currentPaceSecPerKm: null as number | null,
   avgPaceSecPerKm: null as number | null,
   currentSpeedMps: 0,
@@ -85,6 +101,7 @@ const initialState = {
   accuracyM: null as number | null,
   filteredCount: 0,
   unsyncedCount: 0,
+  localWriteVersion: 0,
   isOnline: true,
   syncStatus: "idle" as const,
   syncError: null as string | null,
@@ -98,8 +115,19 @@ export const useTrackingStore = create<TrackingState>((set, get) => ({
   setSportType: (sportType) => set({ sportType }),
   setOnline: (isOnline) => set({ isOnline }),
   setGpsStatus: (gpsStatus, gpsError = null) => set({ gpsStatus, gpsError }),
-  setSyncState: (syncStatus, unsyncedCount, syncError = null) =>
-    set({ syncStatus, unsyncedCount, syncError }),
+  setSyncState: (syncStatus, unsyncedCount, syncError = null, expectedWriteVersion) => {
+    const s = get();
+    // Preserve count of any new GPS points appended while an async sync was in flight
+    const concurrentWrites =
+      expectedWriteVersion !== undefined
+        ? Math.max(0, s.localWriteVersion - expectedWriteVersion)
+        : 0;
+    set({
+      syncStatus,
+      unsyncedCount: Math.max(0, unsyncedCount + concurrentWrites),
+      syncError,
+    });
+  },
   setVisibilityWarning: (visibilityHiddenWarning) => set({ visibilityHiddenWarning }),
 
   startSession: (sessionId, sportType, nowMs) =>
@@ -169,35 +197,58 @@ export const useTrackingStore = create<TrackingState>((set, get) => ({
       : s.distanceMeters + distanceDeltaMeters;
     const nextFiltered = point.isFilteredOut ? s.filteredCount + 1 : s.filteredCount;
 
-    // Live rolling current pace from last ~25 seconds of accepted points
+    // Incremental O(1) live metrics updates (avoids O(N^2) full recompute on every 1 Hz tick)
+    let nextRawMovingSec = s.rawMovingSec;
+    let nextElevGainM = s.elevationGainM;
+    let nextAnchorAlt = s.elevationAnchorAltM;
+    let nextAnchorSeg = s.elevationAnchorSeg;
     let currentSpeed = s.currentSpeedMps;
     let currentPace = s.currentPaceSecPerKm;
+
     if (!point.isFilteredOut) {
-      if (point.speedMps !== null && point.speedMps >= 0.3) {
-        currentSpeed = point.speedMps;
-        currentPace = 1000 / point.speedMps;
-      } else {
-        const recent = nextPoints
-          .filter((p) => !p.isFilteredOut && p.segmentIndex === point.segmentIndex)
-          .slice(-6);
-        if (recent.length >= 2) {
-          const dt = (recent[recent.length - 1].timestampMs - recent[0].timestampMs) / 1000;
-          if (dt >= 2 && distanceDeltaMeters > 0) {
-            const lastPrev = recent[recent.length - 2];
-            const segDt = (point.timestampMs - lastPrev.timestampMs) / 1000;
-            if (segDt > 0) {
-              const spd = distanceDeltaMeters / segDt;
-              currentSpeed = spd;
-              currentPace = spd > 0.3 ? 1000 / spd : null;
-            }
+      const prev = s.lastPoint;
+      const sameSeg = prev !== null && prev.segmentIndex === point.segmentIndex;
+      const segDt = prev ? Math.max(0, (point.timestampMs - prev.timestampMs) / 1000) : 0;
+
+      if (sameSeg && segDt > 0 && segDt <= GPS_GAP_THRESHOLD_SEC) {
+        const segSpeed = distanceDeltaMeters / segDt;
+        if (segSpeed >= MOVING_SPEED_THRESHOLD_MPS[s.sportType] && segDt <= 60) {
+          nextRawMovingSec += segDt;
+        }
+      }
+
+      // Live hysteresis elevation gain (3.0m dead-band matching computeElevationMetrics)
+      if (point.altitudeM !== null && Number.isFinite(point.altitudeM)) {
+        if (nextAnchorAlt === null || nextAnchorSeg !== point.segmentIndex) {
+          nextAnchorAlt = point.altitudeM;
+          nextAnchorSeg = point.segmentIndex;
+        } else {
+          const delta = point.altitudeM - nextAnchorAlt;
+          if (delta >= 3.0) {
+            nextElevGainM = Number((nextElevGainM + delta).toFixed(1));
+            nextAnchorAlt = point.altitudeM;
+          } else if (delta <= -3.0) {
+            nextAnchorAlt = point.altitudeM;
           }
         }
       }
+
+      if (point.speedMps !== null && Number.isFinite(point.speedMps) && point.speedMps >= 0.3) {
+        currentSpeed = point.speedMps;
+        currentPace = 1000 / point.speedMps;
+      } else if (sameSeg && segDt > 0 && segDt <= GPS_GAP_THRESHOLD_SEC && distanceDeltaMeters > 0) {
+        const spd = distanceDeltaMeters / segDt;
+        currentSpeed = spd;
+        currentPace = spd > 0.3 ? 1000 / spd : null;
+      } else if (sameSeg && segDt > 0) {
+        currentSpeed = 0;
+        currentPace = null;
+      }
     }
 
-    const metrics = computeActivityMetrics(nextPoints, s.sportType, {
-      pausedTimeSec: s.accumulatedPausedMs / 1000,
-    });
+    const roundedMovingSec = Math.round(nextRawMovingSec);
+    const avgSpeed = roundedMovingSec > 0 ? nextDistance / roundedMovingSec : 0;
+    const avgPace = avgSpeed > 0.15 ? Number((1000 / avgSpeed).toFixed(1)) : null;
 
     const gpsStatus: GpsSignalStatus =
       point.accuracyM === null
@@ -214,14 +265,18 @@ export const useTrackingStore = create<TrackingState>((set, get) => ({
       lastPoint: point.isFilteredOut ? s.lastPoint : point,
       nextSeq: point.seq + 1,
       distanceMeters: nextDistance,
-      movingTimeSec: metrics.movingTimeSec,
-      elevationGainM: metrics.elevationGainM,
-      avgPaceSecPerKm: metrics.avgPaceSecPerKm,
+      movingTimeSec: roundedMovingSec,
+      rawMovingSec: nextRawMovingSec,
+      elevationGainM: nextElevGainM,
+      elevationAnchorAltM: nextAnchorAlt,
+      elevationAnchorSeg: nextAnchorSeg,
+      avgPaceSecPerKm: avgPace,
       currentSpeedMps: currentSpeed,
       currentPaceSecPerKm: currentPace,
       accuracyM: point.accuracyM,
       filteredCount: nextFiltered,
       unsyncedCount: s.unsyncedCount + 1,
+      localWriteVersion: s.localWriteVersion + 1,
       gpsStatus,
       gpsError: null,
     });
@@ -264,6 +319,20 @@ export const useTrackingStore = create<TrackingState>((set, get) => ({
       wasInterrupted: true,
     });
 
+    // Seed incremental elevation hysteresis anchor from last accepted altitude point
+    let anchorAlt: number | null = null;
+    let anchorSeg: number | null = null;
+    for (const p of accepted) {
+      if (p.altitudeM !== null && Number.isFinite(p.altitudeM)) {
+        if (anchorAlt === null || anchorSeg !== p.segmentIndex) {
+          anchorAlt = p.altitudeM;
+          anchorSeg = p.segmentIndex;
+        } else if (Math.abs(p.altitudeM - anchorAlt) >= 3.0) {
+          anchorAlt = p.altitudeM;
+        }
+      }
+    }
+
     set({
       sessionId: snapshot.sessionId,
       sportType: snapshot.sportType,
@@ -283,6 +352,9 @@ export const useTrackingStore = create<TrackingState>((set, get) => ({
       activeTimeSec: Math.max(0, snapshot.elapsedTimeSec - Math.floor(snapshot.accumulatedPausedMs / 1000)),
       pausedTimeSec: Math.floor(snapshot.accumulatedPausedMs / 1000),
       movingTimeSec: metrics.movingTimeSec,
+      rawMovingSec: metrics.movingTimeSec,
+      elevationAnchorAltM: anchorAlt,
+      elevationAnchorSeg: anchorSeg,
       avgPaceSecPerKm: metrics.avgPaceSecPerKm,
       currentPaceSecPerKm: null,
       currentSpeedMps: 0,
@@ -290,6 +362,7 @@ export const useTrackingStore = create<TrackingState>((set, get) => ({
       accuracyM: snapshot.lastAccuracyM,
       filteredCount: metrics.filteredPointCount,
       unsyncedCount: points.filter((p) => !p.synced).length,
+      localWriteVersion: 0,
       interruptionEvents: [
         ...snapshot.interruptionEvents,
         { atMs: Date.now(), reason: "page_reload" },

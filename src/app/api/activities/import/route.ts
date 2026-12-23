@@ -80,7 +80,7 @@ export async function POST(request: Request) {
 
   const { data: profile } = await supabase
     .from("profiles")
-    .select("weight_kg")
+    .select("weight_kg, max_heart_rate, resting_heart_rate")
     .eq("id", user.id)
     .maybeSingle();
 
@@ -95,9 +95,11 @@ export async function POST(request: Request) {
       points: parsedRoute.points,
       sessionId,
       userWeightKg: profile?.weight_kg ? Number(profile.weight_kg) : null,
+      maxHeartRate: profile?.max_heart_rate ? Number(profile.max_heart_rate) : null,
+      restingHeartRate: profile?.resting_heart_rate ? Number(profile.resting_heart_rate) : null,
     });
 
-    await supabase.from("health_integrations").upsert(
+    const { error: intErr } = await supabase.from("health_integrations").upsert(
       {
         user_id: user.id,
         provider: fitProvider,
@@ -106,6 +108,9 @@ export async function POST(request: Request) {
       },
       { onConflict: "user_id,provider" }
     );
+    if (intErr) {
+      console.error("[import] health_integrations upsert failed:", intErr.message);
+    }
 
     return NextResponse.json({ ok: true, activity: saved }, { status: 201 });
   } catch (err) {

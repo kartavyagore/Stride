@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AlertCircle, Delete, Loader2, Lock, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
+import { sanitizeNextPath } from "@/lib/validation/schemas";
 import { cn } from "@/lib/utils";
 
 const KEYPAD_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "clear", "0", "back"] as const;
@@ -12,29 +13,30 @@ const KEYPAD_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "clear", "0", 
 function PasscodeLoginInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const rawNext = searchParams.get("next") || "/dashboard";
-  const nextPath = rawNext.startsWith("/") && !rawNext.startsWith("//") ? rawNext : "/dashboard";
+  const nextPath = sanitizeNextPath(searchParams.get("next"), "/dashboard");
   const sessionReason = searchParams.get("reason");
 
   const [length, setLength] = React.useState(4);
   const [configured, setConfigured] = React.useState<boolean | null>(null);
-  const [missingVars, setMissingVars] = React.useState<string[]>([]);
   const [passcode, setPasscode] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [remaining, setRemaining] = React.useState<number | null>(null);
 
+  // Refs avoid calling fetch inside React state updaters (prevents StrictMode double-submit)
+  const passcodeRef = React.useRef("");
+  const submittingRef = React.useRef(false);
+
   React.useEffect(() => {
     let active = true;
     fetch("/api/auth/passcode", { cache: "no-store" })
       .then((res) => res.json())
-      .then((data: { configured?: boolean; length?: number; missing?: string[] }) => {
+      .then((data: { configured?: boolean; length?: number }) => {
         if (!active) return;
         setConfigured(Boolean(data.configured));
         if (typeof data.length === "number" && data.length >= 4 && data.length <= 8) {
           setLength(data.length);
         }
-        setMissingVars(Array.isArray(data.missing) ? data.missing : []);
       })
       .catch(() => {
         if (active) setConfigured(false);
@@ -46,7 +48,8 @@ function PasscodeLoginInner() {
 
   const submitPasscode = React.useCallback(
     async (candidate: string) => {
-      if (submitting) return;
+      if (submittingRef.current) return;
+      submittingRef.current = true;
       setSubmitting(true);
       setError(null);
       try {
@@ -62,6 +65,7 @@ function PasscodeLoginInner() {
         };
 
         if (!res.ok || !data.ok) {
+          passcodeRef.current = "";
           setPasscode("");
           if (typeof data.remaining === "number") {
             setRemaining(data.remaining);
@@ -74,45 +78,50 @@ function PasscodeLoginInner() {
         router.push(nextPath);
         router.refresh();
       } catch {
+        passcodeRef.current = "";
         setPasscode("");
         setError("Network error. Check your connection and try again.");
       } finally {
+        submittingRef.current = false;
         setSubmitting(false);
       }
     },
-    [submitting, router, nextPath]
+    [router, nextPath]
   );
 
   const handleDigit = React.useCallback(
     (digit: string) => {
-      if (submitting || configured === false) return;
+      if (submittingRef.current || configured === false) return;
+      if (passcodeRef.current.length >= length) return;
       setError(null);
-      setPasscode((prev) => {
-        if (prev.length >= length) return prev;
-        const next = prev + digit;
-        if (next.length === length) {
-          void submitPasscode(next);
-        }
-        return next;
-      });
+      const next = passcodeRef.current + digit;
+      passcodeRef.current = next;
+      setPasscode(next);
+      if (next.length === length) {
+        void submitPasscode(next);
+      }
     },
-    [submitting, configured, length, submitPasscode]
+    [configured, length, submitPasscode]
   );
 
   const handleBack = React.useCallback(() => {
-    if (submitting) return;
+    if (submittingRef.current) return;
     setError(null);
-    setPasscode((prev) => prev.slice(0, -1));
-  }, [submitting]);
+    const next = passcodeRef.current.slice(0, -1);
+    passcodeRef.current = next;
+    setPasscode(next);
+  }, []);
 
   const handleClear = React.useCallback(() => {
-    if (submitting) return;
+    if (submittingRef.current) return;
     setError(null);
+    passcodeRef.current = "";
     setPasscode("");
-  }, [submitting]);
+  }, []);
 
   React.useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (/^\d$/.test(e.key)) {
         handleDigit(e.key);
       } else if (e.key === "Backspace") {
@@ -154,15 +163,10 @@ function PasscodeLoginInner() {
           <div className="flex items-start gap-2.5 rounded-xl border border-warning/40 bg-warning/10 p-3.5 text-left text-xs text-amber-200">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
             <div>
-              <p className="font-semibold">Passcode env vars required</p>
+              <p className="font-semibold">Passcode login unavailable</p>
               <p className="mt-0.5 text-amber-200/80">
-                Add{" "}
-                <code>
-                  {missingVars.length > 0
-                    ? missingVars.join(", ")
-                    : "STRIDE_OWNER_EMAIL, STRIDE_PASSCODE"}
-                </code>{" "}
-                to <code>.env</code> and Vercel Environment Variables, then redeploy.
+                Server authentication environment variables are missing or invalid. Update your
+                deployment configuration and redeploy.
               </p>
             </div>
           </div>

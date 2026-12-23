@@ -44,7 +44,7 @@ export default async function SegmentsPage() {
         </h1>
         <p className="text-sm text-muted-foreground">
           Automatically recognizes repeated walks, runs, and rides — tracking course PRs,
-          pace progression, and 1-tap **Ghost Pacer** racing.
+          pace progression, and 1-tap <strong>Ghost Pacer</strong> racing.
         </p>
       </div>
 

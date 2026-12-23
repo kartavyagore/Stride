@@ -130,21 +130,32 @@ export async function compressImageForUpload(file: File, maxDim = 1280, quality 
     return file;
   }
   const bitmap = await createImageBitmap(file);
-  const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
-  const w = Math.max(1, Math.round(bitmap.width * scale));
-  const h = Math.max(1, Math.round(bitmap.height * scale));
-  const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return file;
-  ctx.drawImage(bitmap, 0, 0, w, h);
-  bitmap.close?.();
+  try {
+    const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return file;
 
-  const compressedBlob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob((b) => resolve(b), "image/jpeg", quality)
-  );
-  if (!compressedBlob) return file;
-  const safeName = file.name.replace(/\.[^.]+$/, "") || "photo";
-  return new File([compressedBlob], `${safeName}.jpg`, { type: "image/jpeg" });
+    const preserveAlpha = file.type === "image/png" || file.type === "image/webp";
+    const outputMime = preserveAlpha ? "image/webp" : "image/jpeg";
+    const outputExt = preserveAlpha ? "webp" : "jpg";
+    if (!preserveAlpha) {
+      ctx.fillStyle = "#FFFFFF";
+      ctx.fillRect(0, 0, w, h);
+    }
+    ctx.drawImage(bitmap, 0, 0, w, h);
+
+    const compressedBlob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), outputMime, quality)
+    );
+    if (!compressedBlob || compressedBlob.size >= file.size) return file;
+    const safeName = file.name.replace(/\.[^.]+$/, "") || "photo";
+    return new File([compressedBlob], `${safeName}.${outputExt}`, { type: outputMime });
+  } finally {
+    bitmap.close?.();
+  }
 }

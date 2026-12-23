@@ -42,8 +42,14 @@ export function LiveUpdateBanner() {
     const onFocus = () => void checkVersion();
     window.addEventListener("focus", onFocus);
 
-    // Also listen for newly installed Serwist Service Worker
+    // Also listen for newly installed Serwist Service Worker, ignoring the initial
+    // null -> controller claim on a user's very first visit.
+    let hasActivatedController = Boolean(navigator.serviceWorker?.controller);
     const onControllerChange = () => {
+      if (!hasActivatedController) {
+        hasActivatedController = true;
+        return;
+      }
       if (active) setUpdateAvailable(true);
     };
     navigator.serviceWorker?.addEventListener("controllerchange", onControllerChange);

@@ -5,6 +5,7 @@ import { HeartPulse, Radio, ShieldCheck } from "lucide-react";
 import { RouteMap } from "@/components/maps/route-map";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
+import type { UnitSystem } from "@/types/domain";
 import { formatDistance, formatDuration, formatPace } from "@/utils/format";
 
 interface BeaconPayload {
@@ -23,39 +24,69 @@ interface BeaconPayload {
   lastUpdatedAt: string;
 }
 
-export function LiveBeaconViewer({ token }: { token: string }) {
+export function LiveBeaconViewer({
+  token,
+  unit = "km",
+}: {
+  token: string;
+  unit?: UnitSystem;
+}) {
   const [beacon, setBeacon] = React.useState<BeaconPayload | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  const inFlightRef = React.useRef(false);
 
   React.useEffect(() => {
     let active = true;
+    let intervalId: number | null = null;
+    let abortCtrl: AbortController | null = null;
+
+    const stopPolling = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
     const load = async () => {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+      abortCtrl = new AbortController();
       try {
         const res = await fetch(`/api/beacon/${encodeURIComponent(token)}`, {
           cache: "no-store",
+          signal: abortCtrl.signal,
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
+        if (!active) return;
         if (!res.ok) {
-          if (active) setError(data.error || "Live beacon link unavailable.");
+          setError(data.error || "Live beacon link unavailable.");
+          if (res.status === 404 || res.status === 410 || res.status === 403) {
+            stopPolling();
+          }
           return;
         }
-        if (active) {
-          setBeacon(data.beacon);
-          setError(null);
+        setBeacon(data.beacon);
+        setError(null);
+        if (!data.beacon?.isActive || data.beacon?.expired) {
+          stopPolling();
         }
-      } catch {
-        if (active) setError("Could not reach live beacon service.");
+      } catch (err) {
+        if (!active || (err instanceof Error && err.name === "AbortError")) return;
+        setError("Could not reach live beacon service.");
+      } finally {
+        inFlightRef.current = false;
       }
     };
 
     void load();
-    const interval = window.setInterval(() => {
+    intervalId = window.setInterval(() => {
       void load();
     }, 5000);
 
     return () => {
       active = false;
-      window.clearInterval(interval);
+      stopPolling();
+      abortCtrl?.abort();
     };
   }, [token]);
 
@@ -111,7 +142,7 @@ export function LiveBeaconViewer({ token }: { token: string }) {
           <CardContent className="p-4 text-center">
             <p className="text-[10px] uppercase tracking-widest text-muted-foreground">Distance</p>
             <p className="metric-value mt-1 text-3xl font-bold text-white">
-              {formatDistance(beacon.distanceMeters, "km")}
+              {formatDistance(beacon.distanceMeters, unit)}
             </p>
           </CardContent>
         </Card>
@@ -127,7 +158,7 @@ export function LiveBeaconViewer({ token }: { token: string }) {
           <CardContent className="p-4 text-center">
             <p className="text-[10px] uppercase tracking-widest text-muted-foreground">Pace</p>
             <p className="metric-value mt-1 text-3xl font-bold text-accent">
-              {formatPace(beacon.paceSecPerKm, "km")}/km
+              {formatPace(beacon.paceSecPerKm, unit)}/{unit}
             </p>
           </CardContent>
         </Card>

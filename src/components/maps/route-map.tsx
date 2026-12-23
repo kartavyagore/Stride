@@ -49,7 +49,7 @@ export function RouteMap({
   const ghostMarkerRef = React.useRef<Marker | null>(null);
   const startMarkerRef = React.useRef<Marker | null>(null);
   const endMarkerRef = React.useRef<Marker | null>(null);
-  const photoMarkersRef = React.useRef<Marker[]>([]);
+  const photoMarkersRef = React.useRef<Map<string, Marker>>(new Map());
   const onMapClickRef = React.useRef(onMapClick);
   const [mapReady, setMapReady] = React.useState(false);
   const [mapError, setMapError] = React.useState<string | null>(null);
@@ -181,7 +181,7 @@ export function RouteMap({
       startMarkerRef.current?.remove();
       endMarkerRef.current?.remove();
       photoMarkersRef.current.forEach((m) => m.remove());
-      photoMarkersRef.current = [];
+      photoMarkersRef.current.clear();
       activeMarkerRef.current = null;
       ghostMarkerRef.current = null;
       startMarkerRef.current = null;
@@ -328,11 +328,44 @@ export function RouteMap({
       ghostMarkerRef.current = null;
     }
 
-    // Render pinned journal photos as thumbnail markers on the map
-    photoMarkersRef.current.forEach((m) => m.remove());
-    photoMarkersRef.current = [];
+    if (followUser && markerPos) {
+      map.easeTo({ center: markerPos, zoom: Math.max(map.getZoom(), 15), duration: 400 });
+    } else if (!followUser && pinSource.length >= 2 && replayIndex === null && !onMapClickRef.current) {
+      const bounds = new maplibregl.LngLatBounds(pinSource[0], pinSource[0]);
+      for (const c of pinSource) bounds.extend(c);
+      map.fitBounds(bounds, { padding: 48, maxZoom: 16, duration: 500 });
+    }
+  }, [coordinates, guideCoordinates, ghostMarker, activeMarker, replayIndex, followUser, mapReady]);
+
+  // Keep route line/glow color synchronized when `color` prop updates after mount
+  React.useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    if (map.getLayer("stride-route-glow")) {
+      map.setPaintProperty("stride-route-glow", "line-color", color);
+    }
+    if (map.getLayer("stride-route-line")) {
+      map.setPaintProperty("stride-route-line", "line-color", color);
+    }
+  }, [color, mapReady]);
+
+  // Diff photo pin markers by ID so 1 Hz GPS ticks/replay frames never flicker images or close popups
+  React.useEffect(() => {
+    const map = mapRef.current;
+    const maplibregl = libRef.current;
+    if (!map || !maplibregl || !mapReady) return;
+
+    const existing = photoMarkersRef.current;
+    const nextIds = new Set<string>();
+
     for (const pin of photoPins) {
       if (pin.lat === null || pin.lng === null) continue;
+      nextIds.add(pin.id);
+      const currentMarker = existing.get(pin.id);
+      if (currentMarker) {
+        currentMarker.setLngLat([pin.lng, pin.lat]);
+        continue;
+      }
       const el = document.createElement("div");
       el.className =
         "h-8 w-8 overflow-hidden rounded-full border-2 border-white shadow-lg ring-2 ring-primary/60 cursor-pointer";
@@ -341,23 +374,21 @@ export function RouteMap({
       img.alt = pin.caption || "Journal photo";
       img.className = "h-full w-full object-cover";
       el.appendChild(img);
-      const marker = new maplibregl.Marker({ element: el })
-        .setLngLat([pin.lng, pin.lat]);
+      const marker = new maplibregl.Marker({ element: el }).setLngLat([pin.lng, pin.lat]);
       if (pin.caption) {
         marker.setPopup(new maplibregl.Popup({ offset: 18 }).setText(pin.caption));
       }
       marker.addTo(map);
-      photoMarkersRef.current.push(marker);
+      existing.set(pin.id, marker);
     }
 
-    if (followUser && markerPos) {
-      map.easeTo({ center: markerPos, zoom: Math.max(map.getZoom(), 15), duration: 400 });
-    } else if (!followUser && pinSource.length >= 2 && replayIndex === null && !onMapClickRef.current) {
-      const bounds = new maplibregl.LngLatBounds(pinSource[0], pinSource[0]);
-      for (const c of pinSource) bounds.extend(c);
-      map.fitBounds(bounds, { padding: 48, maxZoom: 16, duration: 500 });
+    for (const [id, marker] of existing.entries()) {
+      if (!nextIds.has(id)) {
+        marker.remove();
+        existing.delete(id);
+      }
     }
-  }, [coordinates, guideCoordinates, ghostMarker, activeMarker, replayIndex, photoPins, followUser, mapReady]);
+  }, [photoPins, mapReady]);
 
   if (mapError) {
     return (
