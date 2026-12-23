@@ -6,6 +6,8 @@ import type {
 } from "@/types/domain";
 
 const EARTH_RADIUS_M = 6_371_008.8;
+export const GPS_GAP_THRESHOLD_SEC = 25;
+export const DEFAULT_MAX_ACCURACY_METERS = 25;
 
 /**
  * Sport-specific realistic upper-bound speed limits (m/s) used to detect GPS teleports.
@@ -99,7 +101,7 @@ export function evaluateGpsPoint(
   sportType: SportType,
   options: GpsFilterOptions = {}
 ): GpsFilterDecision {
-  const maxAccuracy = options.maxAccuracyMeters ?? 50;
+  const maxAccuracy = options.maxAccuracyMeters ?? DEFAULT_MAX_ACCURACY_METERS;
   const minDisplacement = options.minDisplacementMeters ?? 2.0;
 
   // Validate numeric bounds
@@ -180,9 +182,22 @@ export function evaluateGpsPoint(
     candidate.lat,
     candidate.lng
   );
-  const impliedSpeed = dist / dtSec;
   const maxAllowedSpeed = MAX_REALISTIC_SPEED_MPS[sportType];
-  const isGap = dtSec > (options.maxTimeJumpWithoutDistanceWarningSec ?? 25);
+  const gapThreshold = options.maxTimeJumpWithoutDistanceWarningSec ?? GPS_GAP_THRESHOLD_SEC;
+  const isGap = dtSec > gapThreshold;
+
+  // Do NOT bridge straight-line distance across long GPS gaps (>25s, tunnels/OS locks)
+  if (isGap) {
+    return {
+      accepted: true,
+      reason: null,
+      distanceFromPrevMeters: 0,
+      impliedSpeedMps: null,
+      isGap: true,
+    };
+  }
+
+  const impliedSpeed = dist / dtSec;
 
   if (impliedSpeed > maxAllowedSpeed && dist > 15) {
     return {
@@ -343,6 +358,9 @@ export function computeSplits(
     }
 
     const dtSec = Math.max(0, (curr.timestampMs - prev.timestampMs) / 1000);
+    if (dtSec > GPS_GAP_THRESHOLD_SEC) {
+      continue;
+    }
     const segDist = haversineDistanceMeters(prev.lat, prev.lng, curr.lat, curr.lng);
     const segSpeed = dtSec > 0 ? segDist / dtSec : 0;
     const segMoving = segSpeed >= movingThreshold && dtSec <= 60 ? dtSec : 0;
@@ -486,12 +504,16 @@ export function computeActivityMetrics(
     }
 
     const dtSec = Math.max(0, (curr.timestampMs - prev.timestampMs) / 1000);
+    if (dtSec > GPS_GAP_THRESHOLD_SEC) {
+      // Treat long GPS gaps as a segment break — never bridge straight-line distance
+      gpsGapCount += 1;
+      windowPts.length = 0;
+      windowPts.push({ t: curr.timestampMs, d: totalDist });
+      continue;
+    }
+
     const segDist = haversineDistanceMeters(prev.lat, prev.lng, curr.lat, curr.lng);
     totalDist += segDist;
-
-    if (dtSec > 30) {
-      gpsGapCount += 1;
-    }
 
     const speed = dtSec > 0 ? segDist / dtSec : 0;
     if (speed >= movingThreshold && dtSec <= 60) {
@@ -601,7 +623,7 @@ export function computeActivityMetrics(
     notes.push({
       code: "gps_gaps",
       severity: "warning",
-      message: `${gpsGapCount} GPS gap${gpsGapCount === 1 ? "" : "s"} (>30s between points) detected — possible screen lock or weak signal.`,
+      message: `${gpsGapCount} GPS gap${gpsGapCount === 1 ? "" : "s"} (>${GPS_GAP_THRESHOLD_SEC}s between points) detected and NOT bridged with straight-line distance.`,
     });
   }
 

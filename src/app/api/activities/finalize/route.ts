@@ -5,6 +5,12 @@ import {
   computeHeartRateMetrics,
 } from "@/features/analytics/sports-science";
 import { computeActivityMetrics } from "@/features/gps/engine";
+import {
+  countGpsGapBreaks,
+  fetchDemElevationCorrection,
+  snapRouteToRoads,
+} from "@/features/gps/enrichment";
+import { fetchAllActivityPointRows } from "@/features/gps/pagination";
 import { fetchActivityWeather } from "@/features/weather/open-meteo";
 import { checkRateLimit } from "@/lib/security/rate-limit";
 import { getAuthenticatedUser } from "@/lib/supabase/server";
@@ -60,14 +66,12 @@ export async function POST(request: Request) {
     .eq("id", user.id)
     .maybeSingle();
 
-  // Pull all stored GPS points to deterministically recompute metrics server-side
-  const { data: pointRows, error: pointsError } = await supabase
-    .from("activity_points")
-    .select("*")
-    .eq("activity_id", activityId)
-    .eq("user_id", user.id)
-    .order("seq", { ascending: true })
-    .limit(20000);
+  // Pull ALL stored GPS points using .range() pagination to avoid PostgREST's 1,000-row cap
+  const { rows: pointRows, error: pointsError } = await fetchAllActivityPointRows(
+    supabase,
+    activityId,
+    { userId: user.id }
+  );
 
   if (pointsError) {
     return NextResponse.json(
@@ -76,7 +80,7 @@ export async function POST(request: Request) {
     );
   }
 
-  const points: GpsPoint[] = (pointRows ?? []).map((r) => ({
+  const points: GpsPoint[] = pointRows.map((r) => ({
     clientPointId: String(r.client_point_id),
     sessionId: input.sessionId,
     seq: Number(r.seq),
@@ -113,25 +117,53 @@ export async function POST(request: Request) {
     restingHr: profile?.resting_heart_rate ? Number(profile.resting_heart_rate) : undefined,
   });
 
-  // Fetch real historical weather & air quality from Open-Meteo (free, non-fatal if offline)
+  // Run weather, OSRM snap-to-road map matching, and Open-Meteo DEM elevation in parallel
   const firstAccepted = points.find((p) => !p.isFilteredOut);
-  const weather = firstAccepted
-    ? await fetchActivityWeather(firstAccepted.lat, firstAccepted.lng, input.startedAt)
-    : null;
+  const [weather, mapMatch, demElevation] = await Promise.all([
+    firstAccepted
+      ? fetchActivityWeather(firstAccepted.lat, firstAccepted.lng, input.startedAt)
+      : Promise.resolve(null),
+    snapRouteToRoads(points, input.sportType, metrics.distanceMeters),
+    fetchDemElevationCorrection(points),
+  ]);
 
-  const debrief = buildDeterministicDebrief({
+  const finalElevationGainM = demElevation ? demElevation.elevationGainM : metrics.elevationGainM;
+  const finalElevationLossM = demElevation ? demElevation.elevationLossM : metrics.elevationLossM;
+  const finalMinAltitudeM = demElevation ? demElevation.minAltitudeM : metrics.minAltitudeM;
+  const finalMaxAltitudeM = demElevation ? demElevation.maxAltitudeM : metrics.maxAltitudeM;
+  const finalSummaryPolyline = mapMatch ? mapMatch.matchedPolyline : metrics.summaryPolyline;
+
+  const baseDebrief = buildDeterministicDebrief({
     sportType: input.sportType,
     distanceMeters: metrics.distanceMeters,
     movingTimeSec: metrics.movingTimeSec,
     avgPaceSecPerKm: metrics.avgPaceSecPerKm,
     splits: metrics.splits,
-    elevationGainM: metrics.elevationGainM,
+    elevationGainM: finalElevationGainM,
     avgHeartRate: metrics.avgHeartRate,
     cardiacDriftPct: hrMetrics?.cardiacDriftPct ?? null,
     rpe: input.rpe ?? null,
     weather,
     missingDataNotes: metrics.missingDataNotes,
   });
+
+  const debrief = {
+    ...baseDebrief,
+    gpsEnrichment: {
+      rawDistanceMeters: metrics.distanceMeters,
+      mapMatchedDistanceMeters: mapMatch?.matchedDistanceMeters ?? null,
+      mapMatchedProvider: mapMatch?.provider ?? null,
+      mapMatchedConfidence: mapMatch?.confidence ?? null,
+      rawElevationGainM: metrics.elevationGainM,
+      rawElevationLossM: metrics.elevationLossM,
+      demElevationGainM: demElevation?.elevationGainM ?? null,
+      demElevationLossM: demElevation?.elevationLossM ?? null,
+      demMinAltitudeM: demElevation?.minAltitudeM ?? null,
+      demMaxAltitudeM: demElevation?.maxAltitudeM ?? null,
+      demProvider: demElevation?.provider ?? null,
+      gapBreakCount: countGpsGapBreaks(points),
+    },
+  };
 
   const { data: updated, error: updateError } = await supabase
     .from("activities")
@@ -146,10 +178,10 @@ export async function POST(request: Request) {
       moving_time_sec: metrics.movingTimeSec,
       paused_time_sec: metrics.pausedTimeSec,
       distance_meters: metrics.distanceMeters,
-      elevation_gain_m: metrics.elevationGainM,
-      elevation_loss_m: metrics.elevationLossM,
-      min_altitude_m: metrics.minAltitudeM,
-      max_altitude_m: metrics.maxAltitudeM,
+      elevation_gain_m: finalElevationGainM,
+      elevation_loss_m: finalElevationLossM,
+      min_altitude_m: finalMinAltitudeM,
+      max_altitude_m: finalMaxAltitudeM,
       avg_speed_mps: metrics.avgSpeedMps,
       max_speed_mps: metrics.maxSpeedMps,
       avg_pace_sec_per_km: metrics.avgPaceSecPerKm,
@@ -157,7 +189,7 @@ export async function POST(request: Request) {
       avg_heart_rate: metrics.avgHeartRate,
       max_heart_rate: metrics.maxHeartRate,
       estimated_calories: metrics.estimatedCalories,
-      summary_polyline: metrics.summaryPolyline,
+      summary_polyline: finalSummaryPolyline,
       point_count: metrics.pointCount,
       filtered_point_count: metrics.filteredPointCount,
       gps_quality_score: metrics.gpsQualityScore,
@@ -236,7 +268,7 @@ export async function POST(request: Request) {
     sportType: input.sportType,
     distanceMeters: metrics.distanceMeters,
     movingTimeSec: metrics.movingTimeSec,
-    elevationGainM: metrics.elevationGainM,
+    elevationGainM: finalElevationGainM,
     avgPaceSecPerKm: metrics.avgPaceSecPerKm,
     startedAt: String(updated.started_at),
   });
@@ -260,7 +292,7 @@ export async function POST(request: Request) {
     if (ch.challenge_type === "distance") delta = metrics.distanceMeters / 1000;
     else if (ch.challenge_type === "duration") delta = metrics.movingTimeSec / 60;
     else if (ch.challenge_type === "activities") delta = 1;
-    else if (ch.challenge_type === "elevation") delta = metrics.elevationGainM;
+    else if (ch.challenge_type === "elevation") delta = finalElevationGainM;
 
     if (delta > 0) {
       const nextProgress = Number(p.progress_value ?? 0) + delta;

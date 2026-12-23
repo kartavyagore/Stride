@@ -41,6 +41,8 @@ export interface GpsPoint {
   timestampMs: number;
   lat: number;
   lng: number;
+  rawLat?: number | null;
+  rawLng?: number | null;
   altitudeM: number | null;
   accuracyM: number | null;
   altitudeAccuracyM: number | null;
@@ -146,6 +148,20 @@ export interface ActivitySummary {
     caveats: string[];
     generatedAt: string;
     provenance: "calculated_and_estimated";
+    gpsEnrichment?: {
+      rawDistanceMeters: number;
+      mapMatchedDistanceMeters: number | null;
+      mapMatchedProvider: "osrm" | null;
+      mapMatchedConfidence: number | null;
+      rawElevationGainM: number;
+      rawElevationLossM: number;
+      demElevationGainM: number | null;
+      demElevationLossM: number | null;
+      demMinAltitudeM: number | null;
+      demMaxAltitudeM: number | null;
+      demProvider: "open-meteo" | null;
+      gapBreakCount: number;
+    } | null;
   } | null;
   gradeAdjustedPaceSecPerKm?: number | null;
   trimpLoad?: number | null;

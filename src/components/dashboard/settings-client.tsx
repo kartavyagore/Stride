@@ -4,6 +4,7 @@ import * as React from "react";
 import { useRouter } from "next/navigation";
 import { Download, Loader2, Save, Shield, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { PinLockSettings } from "@/components/settings/pin-lock-settings";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Textarea } from "@/components/ui/input";
@@ -12,9 +13,11 @@ import type { Profile, UnitSystem, VisibilityLevel } from "@/types/domain";
 export function SettingsClient({
   profile,
   email,
+  userId,
 }: {
   profile: Profile | null;
   email: string;
+  userId: string;
 }) {
   const router = useRouter();
   const [displayName, setDisplayName] = React.useState(profile?.displayName ?? "");
@@ -206,6 +209,8 @@ export function SettingsClient({
           </form>
         </CardContent>
       </Card>
+
+      <PinLockSettings userId={userId} />
 
       <Card>
         <CardHeader>

@@ -35,7 +35,7 @@ export default async function SettingsPage() {
           Control your athlete profile, GPS privacy radius, data exports, and account lifecycle.
         </p>
       </div>
-      <SettingsClient profile={profile} email={user.email || ""} />
+      <SettingsClient profile={profile} email={user.email || ""} userId={user.id} />
     </div>
   );
 }

@@ -121,7 +121,7 @@ export function LiveTracker({
   const lastFixAtMsRef = React.useRef<number>(0);
   const gpsQueueRef = React.useRef<Promise<void>>(Promise.resolve());
   const syncingRef = React.useRef(false);
-  const kalmanRef = React.useRef(new GpsKalmanFilter(3.0));
+  const kalmanRef = React.useRef(new GpsKalmanFilter(1.5));
   const bleMonitorRef = React.useRef<BluetoothHeartRateMonitor | null>(null);
   const latestBpmRef = React.useRef<number | null>(null);
   const bleLastUpdatedRef = React.useRef<number | null>(null);
@@ -552,7 +552,8 @@ export function LiveTracker({
     // Serialize async processing so concurrent ticks never collide on nextSeq or lastPoint
     gpsQueueRef.current = gpsQueueRef.current.then(async () => {
       const s = useTrackingStore.getState();
-      if (s.status !== "recording" && s.status !== "interrupted") return;
+      const isAutoPaused = s.status === "paused" && autoPausedRef.current;
+      if (s.status !== "recording" && s.status !== "interrupted" && !isAutoPaused) return;
 
       const nowMs = position.timestamp || Date.now();
       lastFixAtMsRef.current = Date.now();
@@ -565,15 +566,15 @@ export function LiveTracker({
 
       const prevAccepted = s.lastPoint
         ? {
-            lat: s.lastPoint.lat,
-            lng: s.lastPoint.lng,
+            lat: s.lastPoint.rawLat ?? s.lastPoint.lat,
+            lng: s.lastPoint.rawLng ?? s.lastPoint.lng,
             timestampMs: s.lastPoint.timestampMs,
             accuracyM: s.lastPoint.accuracyM,
             segmentIndex: s.lastPoint.segmentIndex,
           }
         : null;
 
-      // 1. FILTER RAW FIX FIRST so teleports/(0,0)/poor-accuracy glitches NEVER poison Kalman!
+      // 1. FILTER RAW FIX FIRST so teleports/(0,0)/poor-accuracy (>25m) glitches NEVER poison Kalman!
       const rawDecision = evaluateGpsPoint(
         {
           lat: rawLat,
@@ -586,35 +587,65 @@ export function LiveTracker({
         s.sportType
       );
 
-      // 2. Smooth only accepted fixes when Kalman is enabled
-      const finalCoords =
-        rawDecision.accepted && useKalmanRef.current
-          ? kalmanRef.current.process(rawLat, rawLng, accuracyM, nowMs)
-          : { lat: rawLat, lng: rawLng };
-
-      // 3. Auto-Pause heuristic using live ref
-      if (
-        autoPauseSettingRef.current &&
+      // Compute displacement-based speed fallback when device reports coords.speed === null
+      const sensorSpeedMps =
         position.coords.speed !== null &&
-        Number.isFinite(position.coords.speed)
-      ) {
-        if (position.coords.speed < 0.45) {
+        Number.isFinite(position.coords.speed) &&
+        position.coords.speed >= 0
+          ? position.coords.speed
+          : null;
+      const dtFromPrevSec = prevAccepted
+        ? Math.max(0, (nowMs - prevAccepted.timestampMs) / 1000)
+        : 0;
+      const derivedSpeedMps =
+        sensorSpeedMps !== null
+          ? sensorSpeedMps
+          : rawDecision.accepted && !rawDecision.isGap && dtFromPrevSec > 0
+            ? rawDecision.distanceFromPrevMeters / dtFromPrevSec
+            : null;
+
+      // 2. Smart Auto-Pause: actually pause timers & bump segmentIndex on resume!
+      if (autoPauseSettingRef.current && derivedSpeedMps !== null) {
+        if (derivedSpeedMps < 0.45) {
           slowTicksRef.current += 1;
-          if (slowTicksRef.current >= 4 && !autoPausedRef.current) {
+          if (slowTicksRef.current >= 4 && !autoPausedRef.current && s.status === "recording") {
             autoPausedRef.current = true;
+            s.pauseSession(nowMs);
+            kalmanRef.current.reset();
+            triggerHaptic("pause");
             speakCue("Auto paused", audioCuesRef.current);
+            const snap = useTrackingStore.getState().getSnapshot();
+            if (snap) await saveLocalSession(snap);
+            return;
           }
-        } else if (position.coords.speed > 0.85) {
+        } else if (derivedSpeedMps > 0.85) {
           slowTicksRef.current = 0;
           if (autoPausedRef.current) {
             autoPausedRef.current = false;
+            s.resumeSession(nowMs);
+            kalmanRef.current.reset();
+            triggerHaptic("resume");
             speakCue("Auto resumed", audioCuesRef.current);
           }
         }
       }
 
+      // If still auto-paused, do not record stationary points or advance timers
+      if (autoPausedRef.current) {
+        return;
+      }
+
+      const activeState = useTrackingStore.getState();
+
+      // 3. Smooth only accepted fixes with 2D velocity Kalman filter (preserving rawLat/rawLng!)
+      const finalCoords =
+        rawDecision.accepted && useKalmanRef.current
+          ? kalmanRef.current.process(rawLat, rawLng, accuracyM, nowMs)
+          : { lat: rawLat, lng: rawLng };
+
       if (rawDecision.isGap && prevAccepted) {
-        s.markInterrupted(
+        kalmanRef.current.reset();
+        activeState.markInterrupted(
           nowMs,
           "gps_timeout",
           Math.round((nowMs - prevAccepted.timestampMs) / 1000)
@@ -628,14 +659,16 @@ export function LiveTracker({
           : null;
 
       const point: GpsPoint = {
-        clientPointId: `${s.sessionId}-pt-${s.nextSeq}-${nowMs}`,
-        sessionId: s.sessionId!,
-        seq: s.nextSeq,
-        segmentIndex: s.currentSegmentIndex,
+        clientPointId: `${activeState.sessionId}-pt-${activeState.nextSeq}-${nowMs}`,
+        sessionId: activeState.sessionId!,
+        seq: activeState.nextSeq,
+        segmentIndex: activeState.currentSegmentIndex,
         recordedAt: new Date(nowMs).toISOString(),
         timestampMs: nowMs,
         lat: finalCoords.lat,
         lng: finalCoords.lng,
+        rawLat,
+        rawLng,
         altitudeM:
           position.coords.altitude !== null && Number.isFinite(position.coords.altitude)
             ? position.coords.altitude
@@ -646,12 +679,7 @@ export function LiveTracker({
           Number.isFinite(position.coords.altitudeAccuracy)
             ? position.coords.altitudeAccuracy
             : null,
-        speedMps:
-          position.coords.speed !== null &&
-          Number.isFinite(position.coords.speed) &&
-          position.coords.speed >= 0
-            ? position.coords.speed
-            : null,
+        speedMps: sensorSpeedMps,
         headingDeg:
           position.coords.heading !== null &&
           Number.isFinite(position.coords.heading) &&
@@ -660,14 +688,14 @@ export function LiveTracker({
             : null,
         heartRate: currentHr,
         cadence: null,
-        isFilteredOut: !rawDecision.accepted || autoPausedRef.current,
-        filterReason: autoPausedRef.current ? "auto_paused" : rawDecision.reason,
+        isFilteredOut: !rawDecision.accepted,
+        filterReason: rawDecision.reason,
         synced: false,
       };
 
-      s.addPoint(
+      activeState.addPoint(
         point,
-        !point.isFilteredOut ? rawDecision.distanceFromPrevMeters : 0
+        !point.isFilteredOut && !rawDecision.isGap ? rawDecision.distanceFromPrevMeters : 0
       );
       await appendLocalGpsPoint(point);
 
@@ -706,6 +734,7 @@ export function LiveTracker({
         title: `STRIDE AI · Recording ${sportName}`,
         message: "GPS tracking stays active even when your screen is locked.",
         distanceFilterMeters: 2,
+        dropSimulated: true,
         onLocation: (loc) => {
           // Adapt native location to GeolocationPosition shape so both paths share the exact same pipeline
           const adapted = {
@@ -837,6 +866,8 @@ export function LiveTracker({
   };
 
   const handlePause = async () => {
+    autoPausedRef.current = false;
+    slowTicksRef.current = 0;
     store.pauseSession(Date.now());
     stopGpsWatch();
     triggerHaptic("pause");

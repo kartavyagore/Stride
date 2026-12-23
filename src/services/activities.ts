@@ -4,6 +4,7 @@ import {
   encodePolyline,
   trimRouteForPrivacy,
 } from "@/features/gps/engine";
+import { fetchAllActivityPointRows } from "@/features/gps/pagination";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import type {
   ActivityDetail,
@@ -232,14 +233,9 @@ export async function getActivityDetail(
   let privacyTrimmed = false;
 
   if (isOwner) {
-    const { data: pointRows } = await supabase
-      .from("activity_points")
-      .select("*")
-      .eq("activity_id", activityId)
-      .order("seq", { ascending: true })
-      .limit(15000);
-    points = (pointRows ?? []).map((r) =>
-      mapPointRow(r as Record<string, unknown>, summary.clientSessionId)
+    const { rows: pointRows } = await fetchAllActivityPointRows(supabase, activityId);
+    points = pointRows.map((r) =>
+      mapPointRow(r, summary.clientSessionId)
     );
 
     // If an activity was left in "recording" / uncomputed state with real GPS points,

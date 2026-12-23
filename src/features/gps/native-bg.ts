@@ -55,9 +55,11 @@ export async function startNativeBackgroundGps(params: {
   title: string;
   message: string;
   distanceFilterMeters?: number;
+  dropSimulated?: boolean;
   onLocation: (location: NativeBgLocation) => void;
   onError: (error: NativeBgError) => void;
 }): Promise<string> {
+  const dropSimulated = params.dropSimulated ?? true;
   return BackgroundGeolocation.addWatcher(
     {
       backgroundTitle: params.title,
@@ -72,6 +74,9 @@ export async function startNativeBackgroundGps(params: {
         return;
       }
       if (location) {
+        if (dropSimulated && location.simulated) {
+          return;
+        }
         params.onLocation(location);
       }
     }

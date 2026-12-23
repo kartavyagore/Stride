@@ -28,6 +28,7 @@ export default async function DashboardLayout({
 
   return (
     <AppShell
+      userId={user.id}
       displayName={profile?.displayName || user.email?.split("@")[0] || "Athlete"}
       username={profile?.username || "athlete"}
     >

@@ -11,6 +11,7 @@ import {
   Footprints,
   HeartPulse,
   LayoutDashboard,
+  Lock,
   LogOut,
   Map as MapIcon,
   Menu,
@@ -24,7 +25,9 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { PinLockGate } from "@/components/auth/pin-lock-gate";
 import { LiveUpdateBanner } from "@/components/dashboard/live-update-banner";
+import { hasPinLock, lockPinSession } from "@/lib/security/pin-lock";
 import { cn } from "@/lib/utils";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { Button } from "@/components/ui/button";
@@ -58,18 +61,32 @@ const MOBILE_TABS = [
 
 export function AppShell({
   children,
+  userId,
   displayName,
   username,
 }: {
   children: React.ReactNode;
+  userId?: string | null;
   displayName?: string | null;
   username?: string | null;
 }) {
   const pathname = usePathname();
   const router = useRouter();
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
+  const [pinEnabled, setPinEnabled] = React.useState(false);
+
+  React.useEffect(() => {
+    setPinEnabled(Boolean(userId && hasPinLock(userId)));
+  }, [userId, pathname]);
+
+  const handleLockApp = () => {
+    window.dispatchEvent(new CustomEvent("stride:pin-lock"));
+  };
 
   const handleSignOut = async () => {
+    if (userId) {
+      lockPinSession(userId);
+    }
     const supabase = createSupabaseBrowserClient();
     if (supabase) {
       await supabase.auth.signOut();
@@ -80,6 +97,7 @@ export function AppShell({
   };
 
   return (
+    <PinLockGate userId={userId} displayName={displayName}>
     <div className="min-h-screen bg-background text-foreground">
       {/* Desktop Sidebar */}
       <aside className="fixed inset-y-0 left-0 z-30 hidden w-64 flex-col border-r border-border bg-surface/95 lg:flex">
@@ -146,6 +164,17 @@ export function AppShell({
               </p>
             </div>
           </div>
+          {pinEnabled && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={handleLockApp}
+              className="mb-1 w-full justify-start text-muted-foreground hover:text-primary"
+            >
+              <Lock className="h-4 w-4" />
+              Lock App (PIN)
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="sm"
@@ -230,7 +259,21 @@ export function AppShell({
                 );
               })}
             </nav>
-            <div className="border-t border-border pt-3">
+            <div className="border-t border-border pt-3 space-y-1">
+              {pinEnabled && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    handleLockApp();
+                  }}
+                  className="w-full justify-start text-muted-foreground hover:text-primary"
+                >
+                  <Lock className="h-4 w-4" />
+                  Lock App (PIN)
+                </Button>
+              )}
               <Button
                 variant="ghost"
                 size="sm"
@@ -308,5 +351,6 @@ export function AppShell({
         </div>
       </nav>
     </div>
+    </PinLockGate>
   );
 }

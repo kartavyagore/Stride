@@ -693,6 +693,54 @@ export function ActivityDetailView({
             ))}
           </div>
 
+          {activity.aiDebrief?.gpsEnrichment && (
+            <div className="grid gap-3 border-t border-border pt-4 sm:grid-cols-3 text-xs">
+              <div className="rounded-xl border border-border bg-card/60 p-3">
+                <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                  Snap-to-Road (OSRM)
+                </p>
+                <p className="mt-1 font-semibold text-white tabular-nums">
+                  {activity.aiDebrief.gpsEnrichment.mapMatchedDistanceMeters !== null
+                    ? `${formatDistance(activity.aiDebrief.gpsEnrichment.mapMatchedDistanceMeters, unit)} matched`
+                    : "Raw GPS track kept"}
+                </p>
+                <p className="mt-0.5 text-[10px] text-muted-foreground">
+                  Raw GPS: {formatDistance(activity.aiDebrief.gpsEnrichment.rawDistanceMeters, unit)}
+                  {activity.aiDebrief.gpsEnrichment.mapMatchedConfidence !== null
+                    ? ` · conf ${Math.round(activity.aiDebrief.gpsEnrichment.mapMatchedConfidence * 100)}%`
+                    : ""}
+                </p>
+              </div>
+              <div className="rounded-xl border border-border bg-card/60 p-3">
+                <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                  Terrain Elevation (DEM)
+                </p>
+                <p className="mt-1 font-semibold text-white tabular-nums">
+                  {activity.aiDebrief.gpsEnrichment.demElevationGainM !== null
+                    ? `+${formatElevation(activity.aiDebrief.gpsEnrichment.demElevationGainM, unit)} / -${formatElevation(activity.aiDebrief.gpsEnrichment.demElevationLossM ?? 0, unit)}`
+                    : "Phone GPS altitude used"}
+                </p>
+                <p className="mt-0.5 text-[10px] text-muted-foreground">
+                  Raw GPS: +{formatElevation(activity.aiDebrief.gpsEnrichment.rawElevationGainM, unit)}
+                  {activity.aiDebrief.gpsEnrichment.demProvider ? " · Open-Meteo DEM" : ""}
+                </p>
+              </div>
+              <div className="rounded-xl border border-border bg-card/60 p-3">
+                <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                  GPS Gap Protection
+                </p>
+                <p className="mt-1 font-semibold text-white tabular-nums">
+                  {activity.aiDebrief.gpsEnrichment.gapBreakCount === 0
+                    ? "Continuous fix (0 gaps)"
+                    : `${activity.aiDebrief.gpsEnrichment.gapBreakCount} gap${activity.aiDebrief.gpsEnrichment.gapBreakCount === 1 ? "" : "s"} (>25s)`}
+                </p>
+                <p className="mt-0.5 text-[10px] text-muted-foreground">
+                  Long gaps are never straight-line bridged
+                </p>
+              </div>
+            </div>
+          )}
+
           {isOwner && activity.points.length > 0 && (() => {
             const accuracies = activity.points
               .map((p) => p.accuracyM)
