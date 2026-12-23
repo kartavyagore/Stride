@@ -40,7 +40,7 @@ export async function POST(
     restingHr: profile?.resting_heart_rate ? Number(profile.resting_heart_rate) : undefined,
   });
 
-  const debrief = buildDeterministicDebrief({
+  const baseDebrief = buildDeterministicDebrief({
     sportType: activity.sportType,
     distanceMeters: activity.distanceMeters,
     movingTimeSec: activity.movingTimeSec,
@@ -53,6 +53,13 @@ export async function POST(
     weather,
     missingDataNotes: activity.missingDataNotes,
   });
+
+  // Preserve journalPhotos, voiceNotes, and gpsEnrichment on refresh
+  const existingDebrief = activity.aiDebrief ?? {};
+  const debrief = {
+    ...existingDebrief,
+    ...baseDebrief,
+  };
 
   await supabase
     .from("activities")

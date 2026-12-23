@@ -17,6 +17,8 @@ export interface RouteMapProps {
   activeMarker?: [number, number] | null;
   /** Optional highlight prefix index for route replay */
   replayIndex?: number | null;
+  /** Optional pinned journal photos shown as interactive markers on the route */
+  photoPins?: Array<{ id: string; url: string; caption?: string | null; lat: number | null; lng: number | null }>;
   /** Optional click callback for interactive route drawing ([lng, lat]) */
   onMapClick?: (lngLat: [number, number]) => void;
   /** Line accent color */
@@ -33,6 +35,7 @@ export function RouteMap({
   ghostMarker = null,
   activeMarker = null,
   replayIndex = null,
+  photoPins = [],
   onMapClick,
   color = "#EA580C",
   followUser = false,
@@ -46,6 +49,7 @@ export function RouteMap({
   const ghostMarkerRef = React.useRef<Marker | null>(null);
   const startMarkerRef = React.useRef<Marker | null>(null);
   const endMarkerRef = React.useRef<Marker | null>(null);
+  const photoMarkersRef = React.useRef<Marker[]>([]);
   const onMapClickRef = React.useRef(onMapClick);
   const [mapReady, setMapReady] = React.useState(false);
   const [mapError, setMapError] = React.useState<string | null>(null);
@@ -176,6 +180,8 @@ export function RouteMap({
       ghostMarkerRef.current?.remove();
       startMarkerRef.current?.remove();
       endMarkerRef.current?.remove();
+      photoMarkersRef.current.forEach((m) => m.remove());
+      photoMarkersRef.current = [];
       activeMarkerRef.current = null;
       ghostMarkerRef.current = null;
       startMarkerRef.current = null;
@@ -322,6 +328,28 @@ export function RouteMap({
       ghostMarkerRef.current = null;
     }
 
+    // Render pinned journal photos as thumbnail markers on the map
+    photoMarkersRef.current.forEach((m) => m.remove());
+    photoMarkersRef.current = [];
+    for (const pin of photoPins) {
+      if (pin.lat === null || pin.lng === null) continue;
+      const el = document.createElement("div");
+      el.className =
+        "h-8 w-8 overflow-hidden rounded-full border-2 border-white shadow-lg ring-2 ring-primary/60 cursor-pointer";
+      const img = document.createElement("img");
+      img.src = pin.url;
+      img.alt = pin.caption || "Journal photo";
+      img.className = "h-full w-full object-cover";
+      el.appendChild(img);
+      const marker = new maplibregl.Marker({ element: el })
+        .setLngLat([pin.lng, pin.lat]);
+      if (pin.caption) {
+        marker.setPopup(new maplibregl.Popup({ offset: 18 }).setText(pin.caption));
+      }
+      marker.addTo(map);
+      photoMarkersRef.current.push(marker);
+    }
+
     if (followUser && markerPos) {
       map.easeTo({ center: markerPos, zoom: Math.max(map.getZoom(), 15), duration: 400 });
     } else if (!followUser && pinSource.length >= 2 && replayIndex === null && !onMapClickRef.current) {
@@ -329,7 +357,7 @@ export function RouteMap({
       for (const c of pinSource) bounds.extend(c);
       map.fitBounds(bounds, { padding: 48, maxZoom: 16, duration: 500 });
     }
-  }, [coordinates, guideCoordinates, ghostMarker, activeMarker, replayIndex, followUser, mapReady]);
+  }, [coordinates, guideCoordinates, ghostMarker, activeMarker, replayIndex, photoPins, followUser, mapReady]);
 
   if (mapError) {
     return (

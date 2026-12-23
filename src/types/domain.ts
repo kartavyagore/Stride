@@ -84,6 +84,28 @@ export interface MissingDataNote {
   message: string;
 }
 
+export interface JournalPhotoPin {
+  id: string;
+  url: string;
+  storagePath: string | null;
+  caption: string | null;
+  lat: number | null;
+  lng: number | null;
+  takenAt: string;
+  paceSecPerKm: number | null;
+  elevationM: number | null;
+  weatherLabel: string | null;
+}
+
+export interface VoiceDiaryNote {
+  id: string;
+  transcript: string;
+  mood: "great" | "good" | "okay" | "tired" | "sore" | null;
+  tags: string[];
+  durationSec: number;
+  createdAt: string;
+}
+
 export interface ActivitySummary {
   id: string;
   userId: string;
@@ -162,6 +184,8 @@ export interface ActivitySummary {
       demProvider: "open-meteo" | null;
       gapBreakCount: number;
     } | null;
+    journalPhotos?: JournalPhotoPin[];
+    voiceNotes?: VoiceDiaryNote[];
   } | null;
   gradeAdjustedPaceSecPerKm?: number | null;
   trimpLoad?: number | null;

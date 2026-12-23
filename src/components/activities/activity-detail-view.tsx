@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   Bot,
+  Box,
   CloudSun,
   Download,
   Heart,
@@ -33,7 +34,10 @@ import {
   YAxis,
 } from "recharts";
 import { toast } from "sonner";
+import { PhotoJournalCard } from "@/components/activities/photo-journal-card";
 import { ShareCardButton } from "@/components/activities/share-card-button";
+import { VoiceDiaryCard } from "@/components/activities/voice-diary-card";
+import { Flyover3DModal } from "@/components/maps/flyover-3d-modal";
 import { RouteMap } from "@/components/maps/route-map";
 import {
   computePacingConsistency,
@@ -44,7 +48,13 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { decodePolyline } from "@/features/gps/engine";
-import type { ActivityComment, ActivityDetail, UnitSystem } from "@/types/domain";
+import type {
+  ActivityComment,
+  ActivityDetail,
+  JournalPhotoPin,
+  UnitSystem,
+  VoiceDiaryNote,
+} from "@/types/domain";
 import {
   formatDateTime,
   formatDistance,
@@ -96,9 +106,16 @@ export function ActivityDetailView({
     return sampled;
   }, [activity.points]);
 
-  // Route Replay state
+  // Route Replay & 3D Flyover state
   const [replayPlaying, setReplayPlaying] = React.useState(false);
   const [replayIndex, setReplayIndex] = React.useState<number | null>(null);
+  const [flyoverOpen, setFlyoverOpen] = React.useState(false);
+  const [journalPhotos, setJournalPhotos] = React.useState<JournalPhotoPin[]>(
+    activity.aiDebrief?.journalPhotos ?? []
+  );
+  const [voiceNotes, setVoiceNotes] = React.useState<VoiceDiaryNote[]>(
+    activity.aiDebrief?.voiceNotes ?? []
+  );
 
   React.useEffect(() => {
     if (!replayPlaying || coords.length < 2) return;
@@ -270,6 +287,8 @@ export function ActivityDetailView({
             </Button>
             <ShareCardButton
               activity={activity}
+              points={activity.points}
+              journalPhotos={journalPhotos}
               unit={unit}
               privacyRadiusMeters={privacyZoneMeters}
             />
@@ -431,6 +450,14 @@ export function ActivityDetailView({
             <div className="flex items-center gap-2">
               <Button
                 size="sm"
+                variant="default"
+                onClick={() => setFlyoverOpen(true)}
+              >
+                <Box className="h-3.5 w-3.5" />
+                3D Flyover
+              </Button>
+              <Button
+                size="sm"
                 variant="secondary"
                 onClick={() => {
                   if (replayIndex === null || replayIndex >= coords.length - 1) {
@@ -448,6 +475,7 @@ export function ActivityDetailView({
         <RouteMap
           coordinates={coords}
           replayIndex={replayIndex}
+          photoPins={journalPhotos}
           color={sportColor(activity.sportType)}
           className="h-[340px] w-full rounded-none sm:h-[420px]"
         />
@@ -842,6 +870,36 @@ export function ActivityDetailView({
           )}
         </CardContent>
       </Card>
+
+      {/* Photo Pins & Voice-Note Micro-Diary */}
+      <div className="grid gap-6 lg:grid-cols-2">
+        <PhotoJournalCard
+          activityId={activity.id}
+          points={activity.points}
+          photos={journalPhotos}
+          isOwner={isOwner}
+          unit={unit}
+          onPhotosChange={setJournalPhotos}
+        />
+        <VoiceDiaryCard
+          activityId={activity.id}
+          notes={voiceNotes}
+          isOwner={isOwner}
+          onNotesChange={setVoiceNotes}
+        />
+      </div>
+
+      {/* 3D Drone Flyover Modal */}
+      <Flyover3DModal
+        title={activity.title}
+        points={activity.points}
+        fallbackCoords={coords}
+        photos={journalPhotos}
+        unit={unit}
+        accentColor={sportColor(activity.sportType)}
+        open={flyoverOpen}
+        onClose={() => setFlyoverOpen(false)}
+      />
 
       {/* Likes & Comments */}
       <Card>
