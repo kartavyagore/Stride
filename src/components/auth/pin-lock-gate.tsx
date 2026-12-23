@@ -78,7 +78,7 @@ export function PinLockGate({
     if (remaining <= 0) {
       setLocked(true);
       setReady(true);
-      void forcePasswordLogin("PIN locked after 5 failed attempts. Sign in with password.");
+      void forcePasswordLogin("PIN locked after 5 failed attempts. Enter your app passcode.");
       return;
     }
 
@@ -118,7 +118,7 @@ export function PinLockGate({
         setError(res.error || "Incorrect PIN.");
         if (res.lockedOut) {
           await forcePasswordLogin(
-            "Too many wrong PIN attempts. Please sign in with your email and password."
+            "Too many wrong PIN attempts. Please unlock with your app passcode."
           );
         }
       } finally {
@@ -233,7 +233,7 @@ export function PinLockGate({
         ) : (
           <p className="text-[11px] text-muted-foreground">
             {attemptsLeft < MAX_PIN_ATTEMPTS
-              ? `${attemptsLeft} attempt${attemptsLeft === 1 ? "" : "s"} remaining before password reset`
+              ? `${attemptsLeft} attempt${attemptsLeft === 1 ? "" : "s"} remaining before sign-out`
               : "Salted PBKDF2-SHA256 quick unlock"}
           </p>
         )}
@@ -290,7 +290,7 @@ export function PinLockGate({
           className="text-muted-foreground hover:text-white"
         >
           <LogOut className="h-4 w-4" />
-          Use email &amp; password instead
+          Sign out &amp; use passcode
         </Button>
       </div>
     </div>

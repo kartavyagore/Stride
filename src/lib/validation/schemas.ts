@@ -128,6 +128,10 @@ export const createChallengeSchema = z.object({
   isPublic: z.boolean().default(true),
 });
 
+export const passcodeLoginSchema = z.object({
+  passcode: z.string().regex(/^\d{4,8}$/, "Passcode must be 4 to 8 digits."),
+});
+
 export const loginSchema = z.object({
   email: z.string().trim().email("Enter a valid email address."),
   password: z.string().min(6, "Password must be at least 6 characters."),

@@ -100,9 +100,9 @@ export function PinLockSettings({ userId }: { userId: string }) {
           </Badge>
         </div>
         <CardDescription>
-          Unlock STRIDE AI instantly with a 4-digit PIN every time you reopen the app while your
-          7-day session stays active. Only a salted PBKDF2-SHA256 hash is stored — never your
-          plaintext PIN. 5 wrong attempts force a full email &amp; password sign-in.
+          Optional extra device-level quick-lock PIN shown on top of your active 7-day session.
+          Only a salted PBKDF2-SHA256 hash is stored — never your plaintext PIN. 5 wrong attempts
+          sign you out back to the server-verified passcode login screen.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">

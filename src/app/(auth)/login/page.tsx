@@ -3,202 +3,247 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
-import { AlertCircle, Loader2, LogIn } from "lucide-react";
-import { z } from "zod";
+import { AlertCircle, Delete, Loader2, Lock, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input, Label } from "@/components/ui/input";
-import { isSupabaseConfigured } from "@/lib/env";
-import { createSupabaseBrowserClient } from "@/lib/supabase/client";
-import { loginSchema } from "@/lib/validation/schemas";
+import { cn } from "@/lib/utils";
 
-type LoginFormValues = z.infer<typeof loginSchema>;
+const KEYPAD_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "clear", "0", "back"] as const;
 
-function LoginFormInner() {
+function PasscodeLoginInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const rawNext = searchParams.get("next") || "/dashboard";
   const nextPath = rawNext.startsWith("/") && !rawNext.startsWith("//") ? rawNext : "/dashboard";
-  const callbackError = searchParams.get("error");
   const sessionReason = searchParams.get("reason");
-  const configured = isSupabaseConfigured();
-  const [googleLoading, setGoogleLoading] = React.useState(false);
 
-  const {
-    register,
-    handleSubmit,
-    formState: { errors, isSubmitting },
-  } = useForm<LoginFormValues>({
-    resolver: zodResolver(loginSchema),
-  });
+  const [length, setLength] = React.useState(4);
+  const [configured, setConfigured] = React.useState<boolean | null>(null);
+  const [missingVars, setMissingVars] = React.useState<string[]>([]);
+  const [passcode, setPasscode] = React.useState("");
+  const [submitting, setSubmitting] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const [remaining, setRemaining] = React.useState<number | null>(null);
 
-  const onSubmit = async (values: LoginFormValues) => {
-    const supabase = createSupabaseBrowserClient();
-    if (!supabase) {
-      toast.error("Supabase environment variables are not configured yet.");
-      return;
-    }
+  React.useEffect(() => {
+    let active = true;
+    fetch("/api/auth/passcode", { cache: "no-store" })
+      .then((res) => res.json())
+      .then((data: { configured?: boolean; length?: number; missing?: string[] }) => {
+        if (!active) return;
+        setConfigured(Boolean(data.configured));
+        if (typeof data.length === "number" && data.length >= 4 && data.length <= 8) {
+          setLength(data.length);
+        }
+        setMissingVars(Array.isArray(data.missing) ? data.missing : []);
+      })
+      .catch(() => {
+        if (active) setConfigured(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
-    const { error } = await supabase.auth.signInWithPassword({
-      email: values.email,
-      password: values.password,
-    });
+  const submitPasscode = React.useCallback(
+    async (candidate: string) => {
+      if (submitting) return;
+      setSubmitting(true);
+      setError(null);
+      try {
+        const res = await fetch("/api/auth/passcode", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ passcode: candidate }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          remaining?: number;
+        };
 
-    if (error) {
-      toast.error(error.message);
-      return;
-    }
+        if (!res.ok || !data.ok) {
+          setPasscode("");
+          if (typeof data.remaining === "number") {
+            setRemaining(data.remaining);
+          }
+          setError(data.error || "Incorrect passcode.");
+          return;
+        }
 
-    // Stamp fresh 7-day persistent login clock on the server
-    await fetch("/api/auth/session-mark", { method: "POST" }).catch(() => {});
+        toast.success("Unlocked — stays signed in for 7 days.");
+        router.push(nextPath);
+        router.refresh();
+      } catch {
+        setPasscode("");
+        setError("Network error. Check your connection and try again.");
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [submitting, router, nextPath]
+  );
 
-    toast.success("Signed in — stays logged in for 7 days.");
-    router.push(nextPath);
-    router.refresh();
-  };
+  const handleDigit = React.useCallback(
+    (digit: string) => {
+      if (submitting || configured === false) return;
+      setError(null);
+      setPasscode((prev) => {
+        if (prev.length >= length) return prev;
+        const next = prev + digit;
+        if (next.length === length) {
+          void submitPasscode(next);
+        }
+        return next;
+      });
+    },
+    [submitting, configured, length, submitPasscode]
+  );
 
-  const handleGoogleLogin = async () => {
-    const supabase = createSupabaseBrowserClient();
-    if (!supabase) {
-      toast.error("Supabase environment variables are not configured yet.");
-      return;
-    }
-    setGoogleLoading(true);
-    const { error } = await supabase.auth.signInWithOAuth({
-      provider: "google",
-      options: {
-        redirectTo: `${window.location.origin}/api/auth/callback?next=${encodeURIComponent(nextPath)}`,
-      },
-    });
-    if (error) {
-      toast.error(error.message);
-      setGoogleLoading(false);
-    }
-  };
+  const handleBack = React.useCallback(() => {
+    if (submitting) return;
+    setError(null);
+    setPasscode((prev) => prev.slice(0, -1));
+  }, [submitting]);
+
+  const handleClear = React.useCallback(() => {
+    if (submitting) return;
+    setError(null);
+    setPasscode("");
+  }, [submitting]);
+
+  React.useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (/^\d$/.test(e.key)) {
+        handleDigit(e.key);
+      } else if (e.key === "Backspace") {
+        handleBack();
+      } else if (e.key === "Escape") {
+        handleClear();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleDigit, handleBack, handleClear]);
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-background p-4">
-      <div className="w-full max-w-md space-y-6">
-        <div className="text-center">
-          <Link href="/" className="font-display text-4xl font-bold tracking-wide text-white">
+    <main className="flex min-h-screen items-center justify-center bg-background p-4 text-foreground">
+      <div className="w-full max-w-xs space-y-7 text-center">
+        <div className="space-y-2">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/15 ring-1 ring-primary/40">
+            {submitting ? (
+              <Loader2 className="h-6 w-6 animate-spin text-primary" />
+            ) : (
+              <Lock className="h-6 w-6 text-primary" />
+            )}
+          </div>
+          <Link href="/" className="block font-display text-4xl font-bold tracking-wide text-white">
             STRIDE <span className="text-primary">AI</span>
           </Link>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Sign in to track real GPS activities and chat with your AI Coach.
+          <p className="text-sm text-muted-foreground">
+            Enter your {length}-digit passcode to unlock.
           </p>
         </div>
 
-        {!configured && (
-          <div className="flex items-start gap-3 rounded-xl border border-warning/40 bg-warning/10 p-4 text-xs text-amber-200">
+        {sessionReason === "session_expired" && (
+          <div className="rounded-xl border border-warning/40 bg-warning/10 p-3 text-xs text-amber-200">
+            Your 7-day session expired. Enter your passcode to unlock for the next 7 days.
+          </div>
+        )}
+
+        {configured === false && (
+          <div className="flex items-start gap-2.5 rounded-xl border border-warning/40 bg-warning/10 p-3.5 text-left text-xs text-amber-200">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
             <div>
-              <p className="font-semibold">Supabase credentials required</p>
+              <p className="font-semibold">Passcode env vars required</p>
               <p className="mt-0.5 text-amber-200/80">
-                Set <code>NEXT_PUBLIC_SUPABASE_URL</code> and{" "}
-                <code>NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY</code> in <code>.env.local</code>{" "}
-                to enable live authentication and cloud sync.
+                Add{" "}
+                <code>
+                  {missingVars.length > 0
+                    ? missingVars.join(", ")
+                    : "STRIDE_OWNER_EMAIL, STRIDE_PASSCODE"}
+                </code>{" "}
+                to <code>.env</code> and Vercel Environment Variables, then redeploy.
               </p>
             </div>
           </div>
         )}
 
-        {sessionReason === "session_expired" && (
-          <div className="rounded-xl border border-warning/40 bg-warning/10 p-3 text-xs text-amber-200">
-            Your 7-day login session expired automatically for security. Sign in to
-            stay logged in for the next 7 days.
+        {/* Passcode Dots */}
+        <div className="flex items-center justify-center gap-4" aria-live="polite">
+          {Array.from({ length }).map((_, i) => {
+            const filled = i < passcode.length;
+            return (
+              <span
+                key={i}
+                className={cn(
+                  "h-4 w-4 rounded-full border-2 transition-all duration-150",
+                  filled
+                    ? "scale-110 border-primary bg-primary shadow-md shadow-primary/40"
+                    : error
+                      ? "border-destructive/70 bg-transparent"
+                      : "border-border-strong bg-transparent"
+                )}
+              />
+            );
+          })}
+        </div>
+
+        {error ? (
+          <div className="flex items-center justify-center gap-1.5 text-xs font-medium text-red-400">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+            <span>{error}</span>
           </div>
+        ) : (
+          <p className="text-[11px] text-muted-foreground">
+            {remaining !== null && remaining < 5
+              ? `${remaining} attempt${remaining === 1 ? "" : "s"} remaining`
+              : "Personal passcode login · stays signed in 7 days"}
+          </p>
         )}
 
-        {callbackError && (
-          <div className="rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-red-200">
-            Authentication callback failed. Please try signing in again.
-          </div>
-        )}
-
-        <Card className="border-border-strong">
-          <CardHeader>
-            <CardTitle className="font-display text-2xl uppercase">Welcome back</CardTitle>
-            <CardDescription>Continue your training log.</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <Button
-              type="button"
-              variant="secondary"
-              className="w-full"
-              onClick={handleGoogleLogin}
-              disabled={googleLoading || !configured}
-            >
-              {googleLoading ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <svg className="h-4 w-4" viewBox="0 0 24 24" aria-hidden="true">
-                  <path
-                    fill="currentColor"
-                    d="M21.35 11.1h-9.18v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81Z"
-                  />
-                </svg>
-              )}
-              Continue with Google
-            </Button>
-
-            <div className="relative flex items-center py-1">
-              <div className="flex-grow border-t border-border" />
-              <span className="mx-3 text-[11px] uppercase tracking-wider text-muted-foreground">
-                or email
-              </span>
-              <div className="flex-grow border-t border-border" />
-            </div>
-
-            <form onSubmit={handleSubmit(onSubmit)} className="space-y-4" noValidate>
-              <div className="space-y-1.5">
-                <Label htmlFor="email">Email</Label>
-                <Input
-                  id="email"
-                  type="email"
-                  autoComplete="email"
-                  placeholder="athlete@example.com"
-                  {...register("email")}
-                />
-                {errors.email && (
-                  <p className="text-xs text-red-400">{errors.email.message}</p>
-                )}
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="password">Password</Label>
-                <Input
-                  id="password"
-                  type="password"
-                  autoComplete="current-password"
-                  placeholder="••••••••"
-                  {...register("password")}
-                />
-                {errors.password && (
-                  <p className="text-xs text-red-400">{errors.password.message}</p>
-                )}
-              </div>
-
-              <Button type="submit" className="w-full" size="lg" disabled={isSubmitting || !configured}>
-                {isSubmitting ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <LogIn className="h-4 w-4" />
-                )}
-                Sign in
-              </Button>
-            </form>
-
-            <p className="pt-2 text-center text-sm text-muted-foreground">
-              New to STRIDE AI?{" "}
-              <Link href="/signup" className="font-semibold text-primary hover:underline">
-                Create account
-              </Link>
-            </p>
-          </CardContent>
-        </Card>
+        {/* Numeric Touch Keypad */}
+        <div className="grid grid-cols-3 gap-3">
+          {KEYPAD_KEYS.map((key) => {
+            if (key === "clear") {
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={handleClear}
+                  disabled={submitting || passcode.length === 0}
+                  className="flex h-16 items-center justify-center rounded-2xl border border-border bg-surface text-xs font-semibold uppercase tracking-wider text-muted-foreground transition-colors hover:bg-card hover:text-white active:scale-95 disabled:opacity-40"
+                >
+                  Clear
+                </button>
+              );
+            }
+            if (key === "back") {
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={handleBack}
+                  disabled={submitting || passcode.length === 0}
+                  aria-label="Backspace"
+                  className="flex h-16 items-center justify-center rounded-2xl border border-border bg-surface text-muted-foreground transition-colors hover:bg-card hover:text-white active:scale-95 disabled:opacity-40"
+                >
+                  <Delete className="h-5 w-5" />
+                </button>
+              );
+            }
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => handleDigit(key)}
+                disabled={submitting || configured === false}
+                className="flex h-16 items-center justify-center rounded-2xl border border-border-strong bg-card font-display text-3xl font-bold text-white transition-all hover:border-primary/50 hover:bg-card/80 active:scale-95 disabled:opacity-40"
+              >
+                {key}
+              </button>
+            );
+          })}
+        </div>
       </div>
     </main>
   );
@@ -207,7 +252,7 @@ function LoginFormInner() {
 export default function LoginPage() {
   return (
     <React.Suspense fallback={<div className="min-h-screen bg-background" />}>
-      <LoginFormInner />
+      <PasscodeLoginInner />
     </React.Suspense>
   );
 }
