@@ -16,7 +16,13 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { GPS_GAP_THRESHOLD_SEC, haversineDistanceMeters } from "@/features/gps/engine";
+import {
+  buildSmoothReplayTrack,
+  damp,
+  dampAngleDeg,
+  sampleReplayAtDistance,
+  type ReplaySample,
+} from "@/features/gps/replay";
 import { saveMediaFile } from "@/features/share/native-share";
 import { getMapStyleUrl } from "@/lib/env";
 import type { GpsPoint, JournalPhotoPin, UnitSystem } from "@/types/domain";
@@ -27,39 +33,6 @@ import {
   formatPace,
   formatSpeed,
 } from "@/utils/format";
-
-interface FlyoverFrame {
-  lng: number;
-  lat: number;
-  cumDistM: number;
-  elapsedSec: number;
-  speedMps: number;
-  paceSecPerKm: number | null;
-  altitudeM: number | null;
-  heartRate: number | null;
-  bearingDeg: number;
-}
-
-function computeBearingDeg(
-  lat1: number,
-  lng1: number,
-  lat2: number,
-  lng2: number
-): number {
-  const toRad = (d: number) => (d * Math.PI) / 180;
-  const toDeg = (r: number) => (r * 180) / Math.PI;
-  const dLng = toRad(lng2 - lng1);
-  const y = Math.sin(dLng) * Math.cos(toRad(lat2));
-  const x =
-    Math.cos(toRad(lat1)) * Math.sin(toRad(lat2)) -
-    Math.sin(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.cos(dLng);
-  return (toDeg(Math.atan2(y, x)) + 360) % 360;
-}
-
-function lerpBearing(fromDeg: number, toDeg: number, t: number): number {
-  let diff = ((toDeg - fromDeg + 540) % 360) - 180;
-  return (fromDeg + diff * t + 360) % 360;
-}
 
 function slugifyFilename(title: string): string {
   const cleaned = title
@@ -89,104 +62,6 @@ interface ReadyVideo {
 
 const EMPTY_PHOTOS: JournalPhotoPin[] = [];
 
-function buildFlyoverFrames(points: GpsPoint[], fallbackCoords: Array<[number, number]>): FlyoverFrame[] {
-  const accepted = points.filter((p) => !p.isFilteredOut).sort((a, b) => a.seq - b.seq);
-  const source: Array<{
-    lng: number;
-    lat: number;
-    ts: number;
-    seg: number;
-    alt: number | null;
-    spd: number | null;
-    hr: number | null;
-  }> =
-    accepted.length >= 2
-      ? accepted.map((p) => ({
-          lng: p.lng,
-          lat: p.lat,
-          ts: p.timestampMs,
-          seg: p.segmentIndex,
-          alt: p.altitudeM,
-          spd: p.speedMps,
-          hr: p.heartRate,
-        }))
-      : fallbackCoords.map(([lng, lat], i) => ({
-          lng,
-          lat,
-          ts: i * 1000,
-          seg: 0,
-          alt: null,
-          spd: null,
-          hr: null,
-        }));
-
-  if (source.length < 2) return [];
-
-  // Downsample gently so drone camera remains buttery smooth even on 10,000+ pt workouts
-  const maxFrames = 360;
-  const step = Math.max(1, Math.ceil(source.length / maxFrames));
-  const sampled = source.filter((_, idx) => idx % step === 0 || idx === source.length - 1);
-
-  // Derive raw gap boundary timestamps from un-sampled points so downsampling never hides real gaps
-  const gapStarts = new Set<number>();
-  for (let i = 1; i < source.length; i++) {
-    const dtSec = (source[i].ts - source[i - 1].ts) / 1000;
-    if (source[i].seg !== source[i - 1].seg || dtSec > GPS_GAP_THRESHOLD_SEC) {
-      gapStarts.add(source[i].ts);
-    }
-  }
-
-  const frames: FlyoverFrame[] = [];
-  let cumDist = 0;
-  let lastBearing = 0;
-  const startTs = sampled[0].ts;
-  const maxSampledDtSec = Math.max(GPS_GAP_THRESHOLD_SEC, step * 5);
-
-  for (let i = 0; i < sampled.length; i++) {
-    const curr = sampled[i];
-    const prev = i > 0 ? sampled[i - 1] : null;
-    const rawDtSec = prev ? Math.max(0, (curr.ts - prev.ts) / 1000) : 0;
-    const isGap =
-      prev !== null &&
-      (curr.seg !== prev.seg || gapStarts.has(curr.ts) || rawDtSec > maxSampledDtSec);
-
-    const segDist =
-      prev && !isGap ? haversineDistanceMeters(prev.lat, prev.lng, curr.lat, curr.lng) : 0;
-    const segDt = prev ? Math.max(0.5, rawDtSec) : 1;
-    if (prev && !isGap) cumDist += segDist;
-
-    const lookAhead = sampled[Math.min(sampled.length - 1, i + 2)];
-    const rawBearing =
-      lookAhead && (lookAhead.lat !== curr.lat || lookAhead.lng !== curr.lng)
-        ? computeBearingDeg(curr.lat, curr.lng, lookAhead.lat, lookAhead.lng)
-        : lastBearing;
-    const bearingDeg = i === 0 ? rawBearing : lerpBearing(lastBearing, rawBearing, 0.28);
-    lastBearing = bearingDeg;
-
-    const speedMps =
-      curr.spd !== null && Number.isFinite(curr.spd) && curr.spd >= 0
-        ? curr.spd
-        : prev && !isGap && segDt > 0
-          ? segDist / segDt
-          : 0;
-    const paceSecPerKm = speedMps > 0.25 ? 1000 / speedMps : null;
-
-    frames.push({
-      lng: curr.lng,
-      lat: curr.lat,
-      cumDistM: cumDist,
-      elapsedSec: Math.max(0, (curr.ts - startTs) / 1000),
-      speedMps,
-      paceSecPerKm,
-      altitudeM: curr.alt,
-      heartRate: curr.hr,
-      bearingDeg,
-    });
-  }
-
-  return frames;
-}
-
 export function Flyover3DModal({
   title,
   points,
@@ -214,27 +89,36 @@ export function Flyover3DModal({
   const lastTickRef = React.useRef<number>(0);
   const recorderRef = React.useRef<MediaRecorder | null>(null);
   const captureStreamRef = React.useRef<MediaStream | null>(null);
-  const recordSpeedFpsRef = React.useRef<number | null>(null);
+  const recordDurationSecRef = React.useRef<number | null>(null);
   const finishStopTimerRef = React.useRef<number | null>(null);
 
-  const frames = React.useMemo(
-    () => buildFlyoverFrames(points, fallbackCoords),
+  const track = React.useMemo(
+    () => buildSmoothReplayTrack(points, fallbackCoords, { smoothingIterations: 2 }),
     [points, fallbackCoords]
+  );
+  const hasTrack = track.vertices.length >= 2 && track.totalDistanceM > 0;
+
+  // Base cinematic duration (~16–28s at 1x) scaled gently by route length
+  const baseDurationSec = React.useMemo(
+    () => Math.min(28, Math.max(12, track.totalDistanceM / 140)),
+    [track.totalDistanceM]
   );
 
   const [mapReady, setMapReady] = React.useState(false);
   const [mapError, setMapError] = React.useState<string | null>(null);
   const [playing, setPlaying] = React.useState(true);
   const [speedMult, setSpeedMult] = React.useState<1 | 2 | 4>(1);
-  const [progressIdx, setProgressIdx] = React.useState(0);
+  const [progressPermille, setProgressPermille] = React.useState(0); // 0..1000
+  const [hudSample, setHudSample] = React.useState<ReplaySample | null>(null);
   const [recordingVideo, setRecordingVideo] = React.useState(false);
   const [savingVideo, setSavingVideo] = React.useState(false);
   const [readyVideo, setReadyVideo] = React.useState<ReadyVideo | null>(null);
 
-  const progressFloatRef = React.useRef(0);
-  const lastRenderedIdxRef = React.useRef(0);
+  const progressRef = React.useRef(0); // continuous 0..1
+  const camRef = React.useRef<{ lng: number; lat: number; bearing: number; pitch: number; zoom: number } | null>(null);
+  const lastHudEmitMsRef = React.useRef(0);
   const cancelRecordingRef = React.useRef(false);
-  const currentFrame = frames[Math.min(frames.length - 1, Math.max(0, progressIdx))] ?? null;
+  const currentFrame = hudSample;
 
   const stopRecorderCleanly = React.useCallback((cancel: boolean) => {
     if (finishStopTimerRef.current !== null) {
@@ -242,7 +126,7 @@ export function Flyover3DModal({
       finishStopTimerRef.current = null;
     }
     cancelRecordingRef.current = cancel;
-    recordSpeedFpsRef.current = null;
+    recordDurationSecRef.current = null;
     const rec = recorderRef.current;
     if (rec && rec.state !== "inactive") {
       try {
@@ -288,21 +172,30 @@ export function Flyover3DModal({
 
   // Initialize tilted 3D MapLibre scene
   React.useEffect(() => {
-    if (!open || frames.length < 2) return;
+    if (!open || !hasTrack) return;
     let disposed = false;
     let map: MapLibreMap | null = null;
     let loadFallbackTimer: number | null = null;
 
+    const first = track.vertices[0];
     setMapReady(false);
     setMapError(null);
-    setProgressIdx(0);
+    setProgressPermille(0);
+    setHudSample(sampleReplayAtDistance(track, 0));
     setReadyVideo(null);
     setRecordingVideo(false);
     setSavingVideo(false);
-    progressFloatRef.current = 0;
-    lastRenderedIdxRef.current = 0;
+    progressRef.current = 0;
+    lastHudEmitMsRef.current = 0;
     cancelRecordingRef.current = false;
-    recordSpeedFpsRef.current = null;
+    recordDurationSecRef.current = null;
+    camRef.current = {
+      lng: first.lng,
+      lat: first.lat,
+      bearing: first.bearingDeg,
+      pitch: 58,
+      zoom: 15.6,
+    };
     setPlaying(true);
 
     async function init() {
@@ -314,10 +207,10 @@ export function Flyover3DModal({
         map = new maplibregl.Map({
           container: containerRef.current,
           style: getMapStyleUrl(),
-          center: [frames[0].lng, frames[0].lat],
-          zoom: 16.2,
-          pitch: 64,
-          bearing: frames[0].bearingDeg,
+          center: [first.lng, first.lat],
+          zoom: 15.6,
+          pitch: 58,
+          bearing: first.bearingDeg,
           attributionControl: { compact: true },
           canvasContextAttributes: { preserveDrawingBuffer: true },
         });
@@ -372,7 +265,7 @@ export function Flyover3DModal({
             // Safe ignore if style doesn't expose vector building source-layer
           }
 
-          const allCoords = frames.map((f) => [f.lng, f.lat] as [number, number]);
+          const allCoords = track.coords;
 
           map.addSource("flyover-base", {
             type: "geojson",
@@ -434,7 +327,7 @@ export function Flyover3DModal({
           el.className =
             "h-5 w-5 rounded-full bg-white border-[3px] border-primary shadow-[0_0_24px_8px_rgba(234,88,12,0.55)]";
           markerRef.current = new maplibregl.Marker({ element: el })
-            .setLngLat([frames[0].lng, frames[0].lat])
+            .setLngLat([first.lng, first.lat])
             .addTo(map);
 
           // Add pinned photo markers along the 3D flyover
@@ -470,7 +363,7 @@ export function Flyover3DModal({
     return () => {
       disposed = true;
       cancelRecordingRef.current = true;
-      recordSpeedFpsRef.current = null;
+      recordDurationSecRef.current = null;
       if (loadFallbackTimer !== null) window.clearTimeout(loadFallbackTimer);
       if (finishStopTimerRef.current !== null) {
         window.clearTimeout(finishStopTimerRef.current);
@@ -493,51 +386,99 @@ export function Flyover3DModal({
       markerRef.current = null;
       map?.remove();
       mapRef.current = null;
+      camRef.current = null;
     };
-  }, [open, frames, photos, accentColor]);
+  }, [open, hasTrack, track, photos, accentColor]);
 
-  // Smooth drone camera + trail updater
-  const applyFrame = React.useCallback(
-    (idx: number) => {
+  // Buttery-smooth 60 FPS damped cinema-drone camera + interpolated glowing trail updater
+  const applyProgress = React.useCallback(
+    (progress01: number, dtSec: number, instant: boolean) => {
       const map = mapRef.current;
-      const frame = frames[idx];
-      if (!map || !frame) return;
+      if (!map || !hasTrack) return;
 
+      const clamped = Math.max(0, Math.min(1, progress01));
+      const targetDistM = clamped * track.totalDistanceM;
+      const sample = sampleReplayAtDistance(track, targetDistM);
+      if (!sample) return;
+
+      // Update glowing trail ending right at the exact interpolated runner tip
       const trailSrc = map.getSource("flyover-trail") as
         | { setData: (data: GeoJSON.FeatureCollection) => void }
         | undefined;
       if (trailSrc) {
-        const sliced = frames.slice(0, idx + 1).map((f) => [f.lng, f.lat]);
         trailSrc.setData({
           type: "FeatureCollection",
           features:
-            sliced.length >= 2
+            sample.trailCoords.length >= 2
               ? [
                   {
                     type: "Feature",
                     properties: {},
-                    geometry: { type: "LineString", coordinates: sliced },
+                    geometry: { type: "LineString", coordinates: sample.trailCoords },
                   },
                 ]
               : [],
         });
       }
 
-      markerRef.current?.setLngLat([frame.lng, frame.lat]);
+      markerRef.current?.setLngLat([sample.lng, sample.lat]);
 
+      // Lead-ahead camera target keeps the upcoming road clearly visible (like a real DJI drone!)
+      const leadDistM = Math.min(45, Math.max(12, track.totalDistanceM * 0.02));
+      const lookTarget = sampleReplayAtDistance(
+        track,
+        Math.min(track.totalDistanceM, targetDistM + leadDistM)
+      ) ?? sample;
+
+      // Gentle intro/outro zoom & pitch curve for a polished cinematic feel
+      const introEase = Math.min(1, clamped / 0.08);
+      const outroEase = Math.min(1, (1 - clamped) / 0.08);
+      const cinematicFactor = Math.min(introEase, outroEase);
+      const targetZoom = 15.5 + 0.75 * cinematicFactor;
+      const targetPitch = 54 + 9 * cinematicFactor;
+
+      const prevCam = camRef.current;
+      if (!prevCam || instant) {
+        camRef.current = {
+          lng: lookTarget.lng,
+          lat: lookTarget.lat,
+          bearing: sample.bearingDeg,
+          pitch: targetPitch,
+          zoom: targetZoom,
+        };
+      } else {
+        // Frame-rate-independent exponential spring damping eliminates ALL camera whip & shake
+        camRef.current = {
+          lng: damp(prevCam.lng, lookTarget.lng, 5.5, dtSec),
+          lat: damp(prevCam.lat, lookTarget.lat, 5.5, dtSec),
+          bearing: dampAngleDeg(prevCam.bearing, sample.bearingDeg, 2.4, dtSec),
+          pitch: damp(prevCam.pitch, targetPitch, 3.0, dtSec),
+          zoom: damp(prevCam.zoom, targetZoom, 3.0, dtSec),
+        };
+      }
+
+      const cam = camRef.current;
       map.jumpTo({
-        center: [frame.lng, frame.lat],
-        bearing: frame.bearingDeg,
-        pitch: 64,
-        zoom: 16.2,
+        center: [cam.lng, cam.lat],
+        bearing: cam.bearing,
+        pitch: cam.pitch,
+        zoom: cam.zoom,
       });
 
-      // Explicitly nudge WebGL compositor so captureStream(30) always receives a fresh frame
+      // Explicitly nudge WebGL compositor so captureStream(30) receives every smooth frame
       if (typeof map.triggerRepaint === "function") {
         map.triggerRepaint();
       }
+
+      // Throttle React HUD re-renders to ~15 Hz (WebGL canvas stays locked at full 60 FPS!)
+      const nowMs = performance.now();
+      if (instant || nowMs - lastHudEmitMsRef.current >= 66) {
+        lastHudEmitMsRef.current = nowMs;
+        setProgressPermille(Math.round(clamped * 1000));
+        setHudSample(sample);
+      }
     },
-    [frames]
+    [hasTrack, track]
   );
 
   // Pause/resume active MediaRecorder in sync with playback so paused frames aren't recorded
@@ -556,42 +497,34 @@ export function Flyover3DModal({
   }, [playing]);
 
   React.useEffect(() => {
-    if (!open || !mapReady || !playing || frames.length < 2) return;
+    if (!open || !mapReady || !playing || !hasTrack) return;
     lastTickRef.current = performance.now();
 
     const step = (now: number) => {
-      const dtSec = Math.min(0.1, (now - lastTickRef.current) / 1000);
+      const dtSec = Math.min(0.05, Math.max(0.001, (now - lastTickRef.current) / 1000));
       lastTickRef.current = now;
 
-      // Use adaptive FPS while recording so short routes still produce a >= 3.5s playable clip
-      const framesPerSec = recordSpeedFpsRef.current ?? 10 * speedMult;
-      const next = progressFloatRef.current + dtSec * framesPerSec;
-      if (next >= frames.length - 1) {
-        progressFloatRef.current = frames.length - 1;
-        lastRenderedIdxRef.current = frames.length - 1;
-        setProgressIdx(frames.length - 1);
-        applyFrame(frames.length - 1);
+      const totalSec = recordDurationSecRef.current ?? baseDurationSec / speedMult;
+      const next = progressRef.current + dtSec / Math.max(1, totalSec);
+
+      if (next >= 1) {
+        progressRef.current = 1;
+        applyProgress(1, dtSec, true);
         setPlaying(false);
         if (recorderRef.current && recorderRef.current.state !== "inactive") {
-          // Hold ~250ms on the final frame so the ending isn't abruptly cut before onstop
           if (finishStopTimerRef.current !== null) {
             window.clearTimeout(finishStopTimerRef.current);
           }
           finishStopTimerRef.current = window.setTimeout(() => {
             finishStopTimerRef.current = null;
             stopRecorderCleanly(false);
-          }, 250);
+          }, 300);
         }
         return;
       }
 
-      progressFloatRef.current = next;
-      const idx = Math.floor(next);
-      if (idx !== lastRenderedIdxRef.current) {
-        lastRenderedIdxRef.current = idx;
-        setProgressIdx(idx);
-        applyFrame(idx);
-      }
+      progressRef.current = next;
+      applyProgress(next, dtSec, false);
       rafRef.current = requestAnimationFrame(step);
     };
 
@@ -599,26 +532,23 @@ export function Flyover3DModal({
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
     };
-  }, [open, mapReady, playing, speedMult, frames.length, applyFrame, stopRecorderCleanly]);
+  }, [open, mapReady, playing, speedMult, hasTrack, baseDurationSec, applyProgress, stopRecorderCleanly]);
 
   const handleRestart = () => {
     if (finishStopTimerRef.current !== null) {
       window.clearTimeout(finishStopTimerRef.current);
       finishStopTimerRef.current = null;
     }
-    progressFloatRef.current = 0;
-    lastRenderedIdxRef.current = 0;
-    setProgressIdx(0);
-    applyFrame(0);
+    progressRef.current = 0;
+    applyProgress(0, 0, true);
     setPlaying(true);
   };
 
-  const handleScrub = (val: number) => {
+  const handleScrub = (permille: number) => {
     setPlaying(false);
-    progressFloatRef.current = val;
-    lastRenderedIdxRef.current = val;
-    setProgressIdx(val);
-    applyFrame(val);
+    const p = Math.max(0, Math.min(1, permille / 1000));
+    progressRef.current = p;
+    applyProgress(p, 0, true);
   };
 
   const exportVideoBlob = React.useCallback(
@@ -730,7 +660,7 @@ export function Flyover3DModal({
         stopMediaStream(captureStreamRef.current);
         captureStreamRef.current = null;
         recorderRef.current = null;
-        recordSpeedFpsRef.current = null;
+        recordDurationSecRef.current = null;
         setRecordingVideo(false);
         const detail =
           (event as Event & { error?: { message?: string } }).error?.message ||
@@ -741,7 +671,7 @@ export function Flyover3DModal({
         stopMediaStream(captureStreamRef.current);
         captureStreamRef.current = null;
         recorderRef.current = null;
-        recordSpeedFpsRef.current = null;
+        recordDurationSecRef.current = null;
         setRecordingVideo(false);
 
         // Skip downloading partial video if modal closed/reset mid-recording
@@ -763,29 +693,25 @@ export function Flyover3DModal({
         void exportVideoBlob(video, true);
       };
 
-      // Guarantee even short routes (e.g. 5–10 frames) record at least ~3.5s so output is playable
-      const minDurationSec = 3.5;
-      const targetDurationSec = Math.min(18, Math.max(minDurationSec, frames.length / 20));
-      recordSpeedFpsRef.current = Math.max(1, (frames.length - 1) / targetDurationSec);
+      // Silky ~6–16s cinematic recording duration regardless of GPS point count
+      recordDurationSecRef.current = Math.min(16, Math.max(6, track.totalDistanceM / 220));
 
-      progressFloatRef.current = 0;
-      lastRenderedIdxRef.current = 0;
-      setProgressIdx(0);
-      applyFrame(0);
-      setSpeedMult(2);
+      progressRef.current = 0;
+      applyProgress(0, 0, true);
+      setSpeedMult(1);
       setPlaying(true);
       setRecordingVideo(true);
 
       // 250ms timeslice prevents empty/0-byte recordings on mobile Chrome & Android WebView
       recorder.start(250);
       toast.info(
-        `Recording 3D map trail (.${fileExt}) — overlay HUD & photo pins aren't captured by canvas export.`
+        `Recording smooth 3D flyover (.${fileExt}) — overlay HUD & photo pins aren't captured by canvas export.`
       );
     } catch (err) {
       stopMediaStream(stream);
       captureStreamRef.current = null;
       recorderRef.current = null;
-      recordSpeedFpsRef.current = null;
+      recordDurationSecRef.current = null;
       setRecordingVideo(false);
       toast.error(
         err instanceof Error && err.name === "SecurityError"
@@ -847,7 +773,7 @@ export function Flyover3DModal({
       </div>
 
       {/* 3D MapLibre Canvas */}
-      {frames.length < 2 ? (
+      {!hasTrack ? (
         <div className="flex h-full w-full items-center justify-center p-6 text-center text-sm text-slate-300">
           <div>
             <p className="font-semibold text-white">Not enough GPS points for a 3D flyover</p>
@@ -933,7 +859,7 @@ export function Flyover3DModal({
         <div className="mx-auto flex max-w-2xl items-center gap-3">
           <Button
             size="icon"
-            onClick={() => (playing ? setPlaying(false) : progressIdx >= frames.length - 1 ? handleRestart() : setPlaying(true))}
+            onClick={() => (playing ? setPlaying(false) : progressRef.current >= 0.999 ? handleRestart() : setPlaying(true))}
             disabled={!mapReady}
             aria-label={playing ? "Pause flyover" : "Play flyover"}
           >
@@ -946,8 +872,8 @@ export function Flyover3DModal({
           <input
             type="range"
             min={0}
-            max={Math.max(1, frames.length - 1)}
-            value={progressIdx}
+            max={1000}
+            value={progressPermille}
             onChange={(e) => handleScrub(Number(e.target.value))}
             aria-label="Flyover progress"
             className="h-1.5 flex-1 cursor-pointer appearance-none rounded-lg bg-white/20 accent-primary"

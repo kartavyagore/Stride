@@ -40,6 +40,10 @@ import { toast } from "sonner";
 import { PhotoJournalCard } from "@/components/activities/photo-journal-card";
 import { VoiceDiaryCard } from "@/components/activities/voice-diary-card";
 import { RouteMap } from "@/components/maps/route-map";
+import {
+  buildSmoothReplayTrack,
+  sampleReplayAtDistance,
+} from "@/features/gps/replay";
 import { saveMediaFile } from "@/features/share/native-share";
 
 const ShareCardButton = dynamic(
@@ -127,9 +131,20 @@ export function ActivityDetailView({
     return sampled;
   }, [activity.points, unit]);
 
-  // Route Replay & 3D Flyover state
+  // Smooth 60 FPS distance-interpolated 2D Route Replay & 3D Flyover state
+  const replayTrack = React.useMemo(
+    () => buildSmoothReplayTrack(activity.points, coords, { smoothingIterations: 2 }),
+    [activity.points, coords]
+  );
   const [replayPlaying, setReplayPlaying] = React.useState(false);
-  const [replayIndex, setReplayIndex] = React.useState<number | null>(null);
+  const [replaySpeed, setReplaySpeed] = React.useState<1 | 2 | 4>(1);
+  const [replayProgress, setReplayProgress] = React.useState(0); // 0..1 continuous
+  const [replayMarker, setReplayMarker] = React.useState<[number, number] | null>(null);
+  const [replayTrail, setReplayTrail] = React.useState<Array<[number, number]> | null>(null);
+  const [replayDistM, setReplayDistM] = React.useState(0);
+  const [replayPaceSec, setReplayPaceSec] = React.useState<number | null>(null);
+  const replayProgressRef = React.useRef(0);
+  const replayLastTickRef = React.useRef(0);
   const [flyoverOpen, setFlyoverOpen] = React.useState(false);
   const [journalPhotos, setJournalPhotos] = React.useState<JournalPhotoPin[]>(
     activity.aiDebrief?.journalPhotos ?? []
@@ -138,23 +153,47 @@ export function ActivityDetailView({
     activity.aiDebrief?.voiceNotes ?? []
   );
 
-  React.useEffect(() => {
-    if (!replayPlaying || coords.length < 2) return;
-    const stepSize = Math.max(1, Math.floor(coords.length / 120));
-    const timer = window.setInterval(() => {
-      setReplayIndex((prev) => {
-        const next = (prev ?? 0) + stepSize;
-        return next >= coords.length - 1 ? coords.length - 1 : next;
-      });
-    }, 80);
-    return () => window.clearInterval(timer);
-  }, [replayPlaying, coords.length]);
+  const applyReplayProgress = React.useCallback(
+    (progress01: number) => {
+      const clamped = Math.max(0, Math.min(1, progress01));
+      replayProgressRef.current = clamped;
+      const sample = sampleReplayAtDistance(
+        replayTrack,
+        clamped * replayTrack.totalDistanceM
+      );
+      if (!sample) return;
+      setReplayProgress(clamped);
+      setReplayMarker([sample.lng, sample.lat]);
+      setReplayTrail(sample.trailCoords);
+      setReplayDistM(sample.cumDistM);
+      setReplayPaceSec(sample.paceSecPerKm);
+    },
+    [replayTrack]
+  );
 
   React.useEffect(() => {
-    if (replayPlaying && coords.length >= 2 && replayIndex !== null && replayIndex >= coords.length - 1) {
-      setReplayPlaying(false);
-    }
-  }, [replayPlaying, replayIndex, coords.length]);
+    if (!replayPlaying || replayTrack.vertices.length < 2) return;
+    let rafId = 0;
+    replayLastTickRef.current = performance.now();
+    // Smooth ~12–22s glide at 1x speed regardless of GPS point density
+    const baseSec = Math.min(22, Math.max(10, replayTrack.totalDistanceM / 180));
+
+    const tick = (now: number) => {
+      const dtSec = Math.min(0.05, (now - replayLastTickRef.current) / 1000);
+      replayLastTickRef.current = now;
+      const next = replayProgressRef.current + (dtSec * replaySpeed) / baseSec;
+      if (next >= 1) {
+        applyReplayProgress(1);
+        setReplayPlaying(false);
+        return;
+      }
+      applyReplayProgress(next);
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [replayPlaying, replaySpeed, replayTrack, applyReplayProgress]);
 
   // Social Likes & Comments state
   const [liked, setLiked] = React.useState(Boolean(activity.likedByMe));
@@ -570,8 +609,8 @@ export function ActivityDetailView({
                 size="sm"
                 variant="secondary"
                 onClick={() => {
-                  if (replayIndex === null || replayIndex >= coords.length - 1) {
-                    setReplayIndex(0);
+                  if (replayProgressRef.current >= 0.999 || replayMarker === null) {
+                    applyReplayProgress(0);
                   }
                   setReplayPlaying((p) => !p);
                 }}
@@ -583,32 +622,49 @@ export function ActivityDetailView({
           )}
         </CardHeader>
         <RouteMap
-          coordinates={coords}
-          replayIndex={replayIndex}
+          coordinates={replayTrack.coords.length >= 2 ? replayTrack.coords : coords}
+          replayMarker={replayMarker}
+          replayTrail={replayTrail}
           photoPins={journalPhotos}
           color={sportColor(activity.sportType)}
           className="h-[340px] w-full rounded-none sm:h-[420px]"
         />
         {coords.length >= 2 && (
-          <div className="flex items-center gap-3 border-t border-border bg-surface px-4 py-3">
-            <span className="text-[11px] font-medium text-muted-foreground tabular-nums">
-              {replayIndex !== null ? `${Math.round((replayIndex / (coords.length - 1)) * 100)}%` : "0%"}
+          <div className="flex flex-wrap items-center gap-3 border-t border-border bg-surface px-4 py-3">
+            <span className="min-w-[34px] text-[11px] font-medium text-muted-foreground tabular-nums">
+              {Math.round(replayProgress * 100)}%
             </span>
             <input
               type="range"
               min={0}
-              max={coords.length - 1}
-              value={replayIndex ?? 0}
+              max={1000}
+              value={Math.round(replayProgress * 1000)}
               onChange={(e) => {
                 setReplayPlaying(false);
-                setReplayIndex(Number(e.target.value));
+                applyReplayProgress(Number(e.target.value) / 1000);
               }}
               aria-label="Replay route progress"
               className="h-1.5 flex-1 cursor-pointer appearance-none rounded-lg bg-muted accent-primary"
             />
-            <span className="text-[11px] text-muted-foreground tabular-nums">
-              {coords.length} pts
-            </span>
+            {replayMarker && (
+              <span className="hidden text-[11px] font-medium text-foreground tabular-nums sm:inline">
+                {formatDistance(replayDistM, unit)} · {formatPace(replayPaceSec, unit)}/{unit}
+              </span>
+            )}
+            <div className="flex rounded-lg border border-border bg-card p-0.5 text-[10px] font-bold">
+              {([1, 2, 4] as const).map((spd) => (
+                <button
+                  key={spd}
+                  type="button"
+                  onClick={() => setReplaySpeed(spd)}
+                  className={`rounded px-1.5 py-0.5 ${
+                    replaySpeed === spd ? "bg-primary text-white" : "text-muted-foreground"
+                  }`}
+                >
+                  {spd}x
+                </button>
+              ))}
+            </div>
           </div>
         )}
       </Card>

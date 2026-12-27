@@ -17,6 +17,10 @@ export interface RouteMapProps {
   activeMarker?: [number, number] | null;
   /** Optional highlight prefix index for route replay */
   replayIndex?: number | null;
+  /** Optional smooth interpolated replay position [lng, lat] (60 FPS 2D replay) */
+  replayMarker?: [number, number] | null;
+  /** Optional smooth interpolated replay trail coords ending at replayMarker */
+  replayTrail?: Array<[number, number]> | null;
   /** Optional pinned journal photos shown as interactive markers on the route */
   photoPins?: Array<{ id: string; url: string; caption?: string | null; lat: number | null; lng: number | null }>;
   /** Optional click callback for interactive route drawing ([lng, lat]) */
@@ -35,6 +39,8 @@ export function RouteMap({
   ghostMarker = null,
   activeMarker = null,
   replayIndex = null,
+  replayMarker = null,
+  replayTrail = null,
   photoPins = [],
   onMapClick,
   color = "#EA580C",
@@ -51,6 +57,8 @@ export function RouteMap({
   const endMarkerRef = React.useRef<Marker | null>(null);
   const photoMarkersRef = React.useRef<Map<string, Marker>>(new Map());
   const onMapClickRef = React.useRef(onMapClick);
+  const replayActiveRef = React.useRef(false);
+  replayActiveRef.current = replayMarker !== null || replayTrail !== null;
   const [mapReady, setMapReady] = React.useState(false);
   const [mapError, setMapError] = React.useState<string | null>(null);
 
@@ -239,7 +247,7 @@ export function RouteMap({
       });
     }
 
-    if (replaySrc) {
+    if (replaySrc && !replayActiveRef.current) {
       const sliced =
         replayIndex !== null && replayIndex >= 1
           ? coordinates.slice(0, replayIndex + 1)
@@ -307,7 +315,7 @@ export function RouteMap({
       } else {
         activeMarkerRef.current.setLngLat(markerPos);
       }
-    } else if (activeMarkerRef.current) {
+    } else if (activeMarkerRef.current && !replayActiveRef.current) {
       activeMarkerRef.current.remove();
       activeMarkerRef.current = null;
     }
@@ -330,12 +338,58 @@ export function RouteMap({
 
     if (followUser && markerPos) {
       map.easeTo({ center: markerPos, zoom: Math.max(map.getZoom(), 15), duration: 400 });
-    } else if (!followUser && pinSource.length >= 2 && replayIndex === null && !onMapClickRef.current) {
+    } else if (
+      !followUser &&
+      pinSource.length >= 2 &&
+      replayIndex === null &&
+      !replayActiveRef.current &&
+      !onMapClickRef.current
+    ) {
       const bounds = new maplibregl.LngLatBounds(pinSource[0], pinSource[0]);
       for (const c of pinSource) bounds.extend(c);
       map.fitBounds(bounds, { padding: 48, maxZoom: 16, duration: 500 });
     }
   }, [coordinates, guideCoordinates, ghostMarker, activeMarker, replayIndex, followUser, mapReady]);
+
+  // Dedicated high-frequency 60 FPS replay trail & dot updater (zero map rebuild/re-bounds!)
+  React.useEffect(() => {
+    const map = mapRef.current;
+    const maplibregl = libRef.current;
+    if (!map || !maplibregl || !mapReady) return;
+    if (replayTrail === null && replayMarker === null) return;
+
+    const replaySrc = map.getSource("stride-route-replay") as
+      | { setData: (data: GeoJSON.FeatureCollection) => void }
+      | undefined;
+    if (replaySrc && replayTrail !== null) {
+      replaySrc.setData({
+        type: "FeatureCollection",
+        features:
+          replayTrail.length >= 2
+            ? [
+                {
+                  type: "Feature",
+                  properties: {},
+                  geometry: { type: "LineString", coordinates: replayTrail },
+                },
+              ]
+            : [],
+      });
+    }
+
+    if (replayMarker) {
+      if (!activeMarkerRef.current) {
+        const el = document.createElement("div");
+        el.className =
+          "h-4 w-4 rounded-full bg-sky-400 border-2 border-white shadow-[0_0_0_6px_rgba(56,189,248,0.28)]";
+        activeMarkerRef.current = new maplibregl.Marker({ element: el })
+          .setLngLat(replayMarker)
+          .addTo(map);
+      } else {
+        activeMarkerRef.current.setLngLat(replayMarker);
+      }
+    }
+  }, [replayMarker, replayTrail, mapReady]);
 
   // Keep route line/glow color synchronized when `color` prop updates after mount
   React.useEffect(() => {
