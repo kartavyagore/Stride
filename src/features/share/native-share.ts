@@ -83,6 +83,91 @@ function safeCanShareFiles(file: File): boolean {
   }
 }
 
+function isUnimplementedPluginError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const code =
+    typeof err === "object" && err !== null && "code" in err
+      ? String((err as { code?: unknown }).code ?? "")
+      : "";
+  return /not implemented|unimplemented/i.test(msg) || /unimplemented/i.test(code);
+}
+
+function hasNativeFilePlugins(): { hasFilesystem: boolean; hasShare: boolean } {
+  if (typeof window === "undefined") {
+    return { hasFilesystem: false, hasShare: false };
+  }
+  try {
+    if (!Capacitor.isNativePlatform()) {
+      return { hasFilesystem: false, hasShare: false };
+    }
+    return {
+      hasFilesystem: Capacitor.isPluginAvailable("Filesystem"),
+      hasShare: Capacitor.isPluginAvailable("Share"),
+    };
+  } catch {
+    return { hasFilesystem: false, hasShare: false };
+  }
+}
+
+async function tryWebShareOrDownloadFallback(params: {
+  blob: Blob;
+  filename: string;
+  mimeType: string;
+  title: string;
+  text?: string;
+  apkOutdatedNotice?: boolean;
+}): Promise<RealShareResult> {
+  const { blob, filename, mimeType, title, text, apkOutdatedNotice = false } = params;
+  const typedBlob = blob.type ? blob : new Blob([blob], { type: mimeType });
+
+  // 1. Try Web Share API Level 2 (works in modern Chrome/WebViews even without Capacitor plugins)
+  if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+    const file = new File([typedBlob], filename, { type: mimeType });
+    try {
+      if (safeCanShareFiles(file)) {
+        await navigator.share({
+          title,
+          ...(text ? { text } : {}),
+          files: [file],
+        });
+        return { method: "web_share_file", ok: true };
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        return { method: "cancelled", ok: false };
+      }
+    }
+  }
+
+  // 2. If running inside an outdated Android APK without Filesystem/Share plugins,
+  //    tell the user honestly because old Android WebView also ignores <a download> on blob URLs.
+  if (apkOutdatedNotice) {
+    try {
+      triggerBrowserDownload(typedBlob, filename);
+    } catch {
+      // ignore
+    }
+    return {
+      method: "capacitor_native",
+      ok: false,
+      error:
+        "Your installed Android APK is outdated (missing Filesystem/Share plugins). Download & install the latest APK from GitHub Actions, or open get-fit-asap.vercel.app in Chrome to download immediately.",
+    };
+  }
+
+  // 3. Standard web/PWA anchor download
+  try {
+    triggerBrowserDownload(typedBlob, filename);
+    return { method: "download", ok: true };
+  } catch (err) {
+    return {
+      method: "download",
+      ok: false,
+      error: err instanceof Error ? err.message : "Could not save file.",
+    };
+  }
+}
+
 /**
  * Universal real file saver/exporter across Capacitor Android/iOS APK and browsers.
  *
@@ -114,7 +199,19 @@ export async function saveMediaFile(params: {
   }
 
   // 1. Native Android/iOS Capacitor APK
+  const { hasFilesystem, hasShare } = hasNativeFilePlugins();
   if (typeof window !== "undefined" && Capacitor.isNativePlatform()) {
+    if (!hasFilesystem) {
+      return tryWebShareOrDownloadFallback({
+        blob,
+        filename,
+        mimeType,
+        title,
+        text,
+        apkOutdatedNotice: true,
+      });
+    }
+
     let base64Data: string;
     try {
       base64Data = await blobToBase64(blob);
@@ -140,9 +237,30 @@ export async function saveMediaFile(params: {
           recursive: true,
         });
         return { method: "capacitor_native", ok: true };
-      } catch {
+      } catch (err) {
+        if (isUnimplementedPluginError(err)) {
+          return tryWebShareOrDownloadFallback({
+            blob,
+            filename,
+            mimeType,
+            title,
+            text,
+            apkOutdatedNotice: true,
+          });
+        }
         // Scoped storage or permission rejection — fall through to Cache + Share Sheet
       }
+    }
+
+    if (!hasShare) {
+      return tryWebShareOrDownloadFallback({
+        blob,
+        filename,
+        mimeType,
+        title,
+        text,
+        apkOutdatedNotice: true,
+      });
     }
 
     try {
@@ -162,6 +280,16 @@ export async function saveMediaFile(params: {
 
       return { method: "capacitor_native", ok: true };
     } catch (err) {
+      if (isUnimplementedPluginError(err)) {
+        return tryWebShareOrDownloadFallback({
+          blob,
+          filename,
+          mimeType,
+          title,
+          text,
+          apkOutdatedNotice: true,
+        });
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (/cancel|dismiss|abort/i.test(msg)) {
         return { method: "cancelled", ok: false };
@@ -219,7 +347,19 @@ export async function sharePosterImage(params: {
   const mimeType = blob.type || "image/png";
 
   // 1. Native Android/iOS Capacitor Share Sheet (REAL file attachment!)
+  const { hasFilesystem, hasShare } = hasNativeFilePlugins();
   if (typeof window !== "undefined" && Capacitor.isNativePlatform()) {
+    if (!hasFilesystem || !hasShare) {
+      return tryWebShareOrDownloadFallback({
+        blob,
+        filename,
+        mimeType,
+        title,
+        text,
+        apkOutdatedNotice: true,
+      });
+    }
+
     try {
       const base64Data = await blobToBase64(blob);
       const written = await Filesystem.writeFile({
@@ -238,6 +378,16 @@ export async function sharePosterImage(params: {
 
       return { method: "capacitor_native", ok: true };
     } catch (err) {
+      if (isUnimplementedPluginError(err)) {
+        return tryWebShareOrDownloadFallback({
+          blob,
+          filename,
+          mimeType,
+          title,
+          text,
+          apkOutdatedNotice: true,
+        });
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (/cancel|dismiss|abort/i.test(msg)) {
         return { method: "cancelled", ok: false };
