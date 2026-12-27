@@ -30,7 +30,7 @@ export default async function AnalyticsPage() {
 
   const [profile, activities, prs] = await Promise.all([
     getUserProfile(user.id),
-    listUserActivities(user.id, { limit: 250 }),
+    listUserActivities(user.id, { limit: 250, includeDebrief: true }),
     listPersonalRecords(user.id),
   ]);
   const diaryPatterns = computeDiaryPatterns(activities);

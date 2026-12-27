@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -13,11 +14,13 @@ import {
   Heart,
   HeartPulse,
   Info,
+  Loader2,
   MessageSquare,
   Pause,
   Play,
   RefreshCw,
   Send,
+  Share2,
   Shield,
   Sparkles,
   Trash2,
@@ -35,10 +38,27 @@ import {
 } from "recharts";
 import { toast } from "sonner";
 import { PhotoJournalCard } from "@/components/activities/photo-journal-card";
-import { ShareCardButton } from "@/components/activities/share-card-button";
 import { VoiceDiaryCard } from "@/components/activities/voice-diary-card";
-import { Flyover3DModal } from "@/components/maps/flyover-3d-modal";
 import { RouteMap } from "@/components/maps/route-map";
+import { saveMediaFile } from "@/features/share/native-share";
+
+const ShareCardButton = dynamic(
+  () => import("@/components/activities/share-card-button").then((m) => m.ShareCardButton),
+  {
+    ssr: false,
+    loading: () => (
+      <Button variant="secondary" size="sm" disabled>
+        <Share2 className="h-4 w-4" />
+        Share Poster
+      </Button>
+    ),
+  }
+);
+
+const Flyover3DModal = dynamic(
+  () => import("@/components/maps/flyover-3d-modal").then((m) => m.Flyover3DModal),
+  { ssr: false }
+);
 import {
   computePacingConsistency,
   computeRelativeEffort,
@@ -144,6 +164,7 @@ export function ActivityDetailView({
   const [commentText, setCommentText] = React.useState("");
   const [postingComment, setPostingComment] = React.useState(false);
   const [deletingActivity, setDeletingActivity] = React.useState(false);
+  const [exportingGpx, setExportingGpx] = React.useState(false);
 
   // Weather, GAP & Auto Post-Activity Debrief state
   const [weather, setWeather] = React.useState(activity.weatherData ?? null);
@@ -221,6 +242,48 @@ export function ActivityDetailView({
       toast.error("Network error while posting comment.");
     } finally {
       setPostingComment(false);
+    }
+  };
+
+  const handleExportGpx = async () => {
+    if (exportingGpx) return;
+    setExportingGpx(true);
+    try {
+      const res = await fetch(`/api/activities/${activity.id}/export`);
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        toast.error(body.error || "Could not export GPX file.");
+        return;
+      }
+      const blob = await res.blob();
+      const disposition = res.headers.get("content-disposition") || "";
+      const match = disposition.match(/filename="?([^";\n]+)"?/i);
+      const safeSlug = activity.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 48);
+      const filename = match?.[1] || `${safeSlug || "stride-activity"}.gpx`;
+
+      const result = await saveMediaFile({
+        blob,
+        filename,
+        mimeType: "application/gpx+xml",
+        title: `${activity.title} (GPX)`,
+        text: `GPX route export for ${activity.title}`,
+      });
+      if (result.method === "cancelled") {
+        return;
+      }
+      if (!result.ok) {
+        toast.error(result.error || "Could not save GPX file.");
+        return;
+      }
+      toast.success(
+        result.method === "capacitor_native"
+          ? "GPX ready to save or share!"
+          : "GPX file downloaded!"
+      );
+    } catch {
+      toast.error("Network error while exporting GPX.");
+    } finally {
+      setExportingGpx(false);
     }
   };
 
@@ -317,11 +380,18 @@ export function ActivityDetailView({
             />
             {isOwner && (
               <>
-                <Button asChild variant="secondary" size="sm">
-                  <a href={`/api/activities/${activity.id}/export`}>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void handleExportGpx()}
+                  disabled={exportingGpx}
+                >
+                  {exportingGpx ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
                     <Download className="h-4 w-4" />
-                    Export GPX
-                  </a>
+                  )}
+                  {exportingGpx ? "Exporting..." : "Export GPX"}
                 </Button>
                 <Button
                   variant="ghost"
@@ -932,17 +1002,19 @@ export function ActivityDetailView({
         />
       </div>
 
-      {/* 3D Drone Flyover Modal */}
-      <Flyover3DModal
-        title={activity.title}
-        points={activity.points}
-        fallbackCoords={coords}
-        photos={journalPhotos}
-        unit={unit}
-        accentColor={sportColor(activity.sportType)}
-        open={flyoverOpen}
-        onClose={() => setFlyoverOpen(false)}
-      />
+      {/* 3D Drone Flyover Modal (lazy-loaded on demand) */}
+      {flyoverOpen && (
+        <Flyover3DModal
+          title={activity.title}
+          points={activity.points}
+          fallbackCoords={coords}
+          photos={journalPhotos}
+          unit={unit}
+          accentColor={sportColor(activity.sportType)}
+          open={flyoverOpen}
+          onClose={() => setFlyoverOpen(false)}
+        />
+      )}
 
       {/* Likes & Comments */}
       <Card>

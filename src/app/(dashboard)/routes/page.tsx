@@ -26,7 +26,9 @@ export default async function RoutesPage() {
     getUserProfile(user.id),
     supabase
       .from("saved_routes")
-      .select("*")
+      .select(
+        "id, name, description, sport_type, source, distance_meters, estimated_duration_sec, waypoints, geometry, summary_polyline, turn_notes, is_public, created_at"
+      )
       .eq("user_id", user.id)
       .order("created_at", { ascending: false })
       .limit(100),

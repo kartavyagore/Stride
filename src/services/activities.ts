@@ -138,6 +138,57 @@ function mapSplitRow(row: Record<string, unknown>): ActivitySplit {
   };
 }
 
+// Explicit column lists exclude heavy PostGIS binary blobs (route_geom, start_point, end_point)
+// and omit large JSONB columns (ai_debrief, weather_data) on list/overview pages by default.
+const ACTIVITY_LIST_COLUMNS = [
+  "id",
+  "user_id",
+  "client_session_id",
+  "title",
+  "description",
+  "sport_type",
+  "status",
+  "visibility",
+  "source",
+  "started_at",
+  "ended_at",
+  "elapsed_time_sec",
+  "moving_time_sec",
+  "paused_time_sec",
+  "distance_meters",
+  "elevation_gain_m",
+  "elevation_loss_m",
+  "min_altitude_m",
+  "max_altitude_m",
+  "avg_speed_mps",
+  "max_speed_mps",
+  "avg_pace_sec_per_km",
+  "best_pace_sec_per_km",
+  "avg_heart_rate",
+  "max_heart_rate",
+  "estimated_calories",
+  "summary_polyline",
+  "point_count",
+  "filtered_point_count",
+  "gps_quality_score",
+  "created_at",
+  "updated_at",
+  "rpe",
+  "gear_id",
+  "grade_adjusted_pace_sec_per_km",
+  "trimp_load",
+  "aerobic_efficiency",
+  "cardiac_drift_pct",
+].join(",");
+
+const ACTIVITY_DETAIL_COLUMNS = [
+  ACTIVITY_LIST_COLUMNS,
+  "missing_data_notes",
+  "weather_data",
+  "ai_debrief",
+  "hr_zone_seconds",
+].join(",");
+
 function escapeLikePattern(raw: string): string {
   return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
@@ -151,6 +202,7 @@ export async function listUserActivities(
     search?: string;
     limit?: number;
     offset?: number;
+    includeDebrief?: boolean;
   } = {}
 ): Promise<ActivitySummary[]> {
   const supabase = await createSupabaseServerClient();
@@ -165,9 +217,13 @@ export async function listUserActivities(
       ? Math.max(0, Math.floor(options.offset))
       : 0;
 
+  const columns = options.includeDebrief
+    ? `${ACTIVITY_LIST_COLUMNS},ai_debrief`
+    : ACTIVITY_LIST_COLUMNS;
+
   let query = supabase
     .from("activities")
-    .select("*")
+    .select(columns)
     .eq("user_id", userId)
     .neq("status", "discarded")
     .order("started_at", { ascending: false })
@@ -192,7 +248,7 @@ export async function listUserActivities(
     return [];
   }
   if (!data) return [];
-  return data.map((row) => mapActivityRow(row as Record<string, unknown>));
+  return data.map((row) => mapActivityRow(row as unknown as Record<string, unknown>));
 }
 
 /**
@@ -206,6 +262,7 @@ export async function listAllUserActivities(
     fromIso?: string;
     toIso?: string;
     includeRecording?: boolean;
+    includeDebrief?: boolean;
     maxRows?: number;
   } = {}
 ): Promise<ActivitySummary[]> {
@@ -215,12 +272,15 @@ export async function listAllUserActivities(
   const pageSize = 1000;
   const maxRows = options.maxRows ?? 10_000;
   const all: ActivitySummary[] = [];
+  const columns = options.includeDebrief
+    ? `${ACTIVITY_LIST_COLUMNS},ai_debrief`
+    : ACTIVITY_LIST_COLUMNS;
 
   for (let offset = 0; offset < maxRows; offset += pageSize) {
     const end = Math.min(offset + pageSize - 1, maxRows - 1);
     let query = supabase
       .from("activities")
-      .select("*")
+      .select(columns)
       .eq("user_id", userId)
       .neq("status", "discarded");
 
@@ -246,7 +306,7 @@ export async function listAllUserActivities(
       break;
     }
     if (!data || data.length === 0) break;
-    all.push(...data.map((row) => mapActivityRow(row as Record<string, unknown>)));
+    all.push(...data.map((row) => mapActivityRow(row as unknown as Record<string, unknown>)));
     if (data.length < pageSize) break;
   }
 
@@ -265,10 +325,11 @@ export async function getActivityDetail(
     return null;
   }
 
-  // Fetch activity row alone first so an embedded join/FK cache mismatch can NEVER cause a false 404
+  // Round-trip 1: Fetch activity row alone (explicit columns, no PostGIS blobs)
+  // so an embedded join/FK cache mismatch can NEVER cause a false 404.
   const { data: row, error } = await supabase
     .from("activities")
-    .select("*")
+    .select(ACTIVITY_DETAIL_COLUMNS)
     .eq("id", activityId)
     .maybeSingle();
 
@@ -278,63 +339,74 @@ export async function getActivityDetail(
   }
   if (!row) return null;
 
-  const summary = mapActivityRow(row as Record<string, unknown>);
+  const summary = mapActivityRow(row as unknown as Record<string, unknown>);
   const isOwner = summary.userId === viewerUserId;
 
-  // Fetch owner profile independently (fail-closed for non-owner privacy zone)
+  // Round-trip 2: Fetch profile, splits, GPS points (owner only), likes, and comments ALL IN PARALLEL
+  const [profileRes, splitsRes, pointsRes, likesCountRes, myLikeRes, commentsRes] =
+    await Promise.all([
+      supabase
+        .from("profiles")
+        .select("id, username, display_name, avatar_url, privacy_zone_meters, weight_kg")
+        .eq("id", summary.userId)
+        .maybeSingle(),
+      supabase
+        .from("activity_splits")
+        .select("*")
+        .eq("activity_id", activityId)
+        .order("split_number", { ascending: true }),
+      isOwner
+        ? fetchAllActivityPointRows(supabase, activityId, { userId: viewerUserId })
+        : Promise.resolve({ rows: [] as Array<Record<string, unknown>>, error: null }),
+      supabase
+        .from("activity_likes")
+        .select("activity_id", { count: "exact", head: true })
+        .eq("activity_id", activityId),
+      supabase
+        .from("activity_likes")
+        .select("activity_id")
+        .eq("activity_id", activityId)
+        .eq("user_id", viewerUserId)
+        .maybeSingle(),
+      supabase
+        .from("activity_comments")
+        .select("id, activity_id, user_id, content, created_at")
+        .eq("activity_id", activityId)
+        .order("created_at", { ascending: true }),
+    ]);
+
   let privacyZoneMeters = 200;
   let ownerProfileLoaded = false;
   let ownerWeightKg: number | null = null;
-  try {
-    const { data: profileRow, error: profileErr } = await supabase
-      .from("profiles")
-      .select("id, username, display_name, avatar_url, privacy_zone_meters, weight_kg")
-      .eq("id", summary.userId)
-      .maybeSingle();
 
-    if (profileErr) {
-      console.error("[getActivityDetail] profile query failed:", profileErr.message);
-    } else if (profileRow) {
-      ownerProfileLoaded = true;
-      privacyZoneMeters = Number(profileRow.privacy_zone_meters ?? 200);
-      ownerWeightKg =
-        profileRow.weight_kg !== null && profileRow.weight_kg !== undefined
-          ? Number(profileRow.weight_kg)
-          : null;
-      summary.author = {
-        id: String(profileRow.id),
-        username: String(profileRow.username),
-        displayName: String(profileRow.display_name),
-        avatarUrl: profileRow.avatar_url ? String(profileRow.avatar_url) : null,
-      };
-    }
-  } catch (err) {
-    console.error("[getActivityDetail] profile lookup error:", err);
+  if (profileRes.error) {
+    console.error("[getActivityDetail] profile query failed:", profileRes.error.message);
+  } else if (profileRes.data) {
+    const profileRow = profileRes.data;
+    ownerProfileLoaded = true;
+    privacyZoneMeters = Number(profileRow.privacy_zone_meters ?? 200);
+    ownerWeightKg =
+      profileRow.weight_kg !== null && profileRow.weight_kg !== undefined
+        ? Number(profileRow.weight_kg)
+        : null;
+    summary.author = {
+      id: String(profileRow.id),
+      username: String(profileRow.username),
+      displayName: String(profileRow.display_name),
+      avatarUrl: profileRow.avatar_url ? String(profileRow.avatar_url) : null,
+    };
   }
 
-  const { data: splitRows } = await supabase
-    .from("activity_splits")
-    .select("*")
-    .eq("activity_id", activityId)
-    .order("split_number", { ascending: true });
-
-  let splits = (splitRows ?? []).map((r) => mapSplitRow(r as Record<string, unknown>));
+  let splits = (splitsRes.data ?? []).map((r) => mapSplitRow(r as Record<string, unknown>));
 
   let points: GpsPoint[] = [];
   let privacyTrimmed = false;
 
   if (isOwner) {
-    const { rows: pointRows, error: pointsError } = await fetchAllActivityPointRows(
-      supabase,
-      activityId,
-      { userId: viewerUserId }
-    );
-    if (pointsError) {
-      console.error("[getActivityDetail] points query failed:", pointsError.message, activityId);
+    if (pointsRes.error) {
+      console.error("[getActivityDetail] points query failed:", pointsRes.error.message, activityId);
     }
-    points = pointRows.map((r) =>
-      mapPointRow(r, summary.clientSessionId)
-    );
+    points = pointsRes.rows.map((r) => mapPointRow(r, summary.clientSessionId));
 
     // If an activity was left in "recording" / uncomputed state with real GPS points,
     // compute accurate preview metrics on the fly so zero real data is hidden.
@@ -384,63 +456,56 @@ export async function getActivityDetail(
     }
   }
 
-  // Load likes and comments independently so a failure never hides the activity
-  let likeCount = 0;
-  let likedByMe = false;
+  const likeCount = likesCountRes.count ?? 0;
+  const likedByMe = Boolean(myLikeRes.data);
   let comments: ActivityDetail["comments"] = [];
 
-  try {
-    const [{ count }, { data: myLike }, { data: commentRows }] = await Promise.all([
-      supabase
-        .from("activity_likes")
-        .select("*", { count: "exact", head: true })
-        .eq("activity_id", activityId),
-      supabase
-        .from("activity_likes")
-        .select("activity_id")
-        .eq("activity_id", activityId)
-        .eq("user_id", viewerUserId)
-        .maybeSingle(),
-      supabase
-        .from("activity_comments")
-        .select("id, activity_id, user_id, content, created_at")
-        .eq("activity_id", activityId)
-        .order("created_at", { ascending: true }),
-    ]);
+  const commentRows = commentsRes.data;
+  if (commentRows && commentRows.length > 0) {
+    const profileMap = new Map<string, { id: string; username: string; displayName: string; avatarUrl: string | null }>();
+    if (summary.author) {
+      profileMap.set(summary.author.id, summary.author);
+    }
 
-    likeCount = count ?? 0;
-    likedByMe = Boolean(myLike);
+    const missingAuthorIds = Array.from(
+      new Set(
+        commentRows
+          .map((c) => String(c.user_id))
+          .filter((uid) => !profileMap.has(uid))
+      )
+    );
 
-    if (commentRows && commentRows.length > 0) {
-      const authorIds = Array.from(new Set(commentRows.map((c) => String(c.user_id))));
+    if (missingAuthorIds.length > 0) {
       const { data: authorProfiles } = await supabase
         .from("profiles")
         .select("id, username, display_name, avatar_url")
-        .in("id", authorIds);
-      const profileMap = new Map<string, Record<string, unknown>>();
+        .in("id", missingAuthorIds);
       for (const ap of authorProfiles ?? []) {
-        profileMap.set(String(ap.id), ap as Record<string, unknown>);
+        profileMap.set(String(ap.id), {
+          id: String(ap.id),
+          username: String(ap.username),
+          displayName: String(ap.display_name),
+          avatarUrl: ap.avatar_url ? String(ap.avatar_url) : null,
+        });
       }
-
-      comments = commentRows.map((c) => {
-        const p = profileMap.get(String(c.user_id));
-        return {
-          id: String(c.id),
-          activityId: String(c.activity_id),
-          userId: String(c.user_id),
-          content: String(c.content),
-          createdAt: String(c.created_at),
-          author: {
-            id: String(p?.id ?? c.user_id),
-            username: String(p?.username ?? "athlete"),
-            displayName: String(p?.display_name ?? "Athlete"),
-            avatarUrl: p?.avatar_url ? String(p.avatar_url) : null,
-          },
-        };
-      });
     }
-  } catch {
-    // Non-fatal fallback
+
+    comments = commentRows.map((c) => {
+      const p = profileMap.get(String(c.user_id));
+      return {
+        id: String(c.id),
+        activityId: String(c.activity_id),
+        userId: String(c.user_id),
+        content: String(c.content),
+        createdAt: String(c.created_at),
+        author: {
+          id: p?.id ?? String(c.user_id),
+          username: p?.username ?? "athlete",
+          displayName: p?.displayName ?? "Athlete",
+          avatarUrl: p?.avatarUrl ?? null,
+        },
+      };
+    });
   }
 
   return {

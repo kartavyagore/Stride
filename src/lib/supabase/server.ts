@@ -1,6 +1,7 @@
 import { createServerClient } from "@supabase/ssr";
 import { createClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
+import { cache } from "react";
 import {
   getSupabasePublishableKey,
   getSupabaseSecretKey,
@@ -13,7 +14,7 @@ if (typeof window !== "undefined") {
   throw new Error("src/lib/supabase/server.ts can only be imported on the server.");
 }
 
-export async function createSupabaseServerClient() {
+async function createSupabaseServerClientImpl() {
   if (!isSupabaseConfigured()) {
     return null;
   }
@@ -43,6 +44,13 @@ export async function createSupabaseServerClient() {
 }
 
 /**
+ * Per-request memoized Supabase SSR client via React `cache()`.
+ * Within a single Server Component render tree (layout + page + services),
+ * only ONE cookie read & client instance is created; across requests nothing is shared.
+ */
+export const createSupabaseServerClient = cache(createSupabaseServerClientImpl);
+
+/**
  * Secret-key Supabase admin client — strictly for trusted server-side operations
  * (e.g., account deletion via auth.admin, live beacon reads, rate limits, cron jobs).
  * Never expose SUPABASE_SECRET_KEY to clients.
@@ -62,7 +70,7 @@ export function createSupabaseAdminClient() {
   });
 }
 
-export async function getAuthenticatedUser() {
+async function getAuthenticatedUserImpl() {
   const supabase = await createSupabaseServerClient();
   if (!supabase) return { user: null, supabase: null };
 
@@ -77,3 +85,10 @@ export async function getAuthenticatedUser() {
 
   return { user, supabase };
 }
+
+/**
+ * Per-request memoized auth lookup via React `cache()`.
+ * Eliminates duplicate remote `auth.getUser()` network round-trips when
+ * layout.tsx, page.tsx, and nested Server Components all check the session.
+ */
+export const getAuthenticatedUser = cache(getAuthenticatedUserImpl);

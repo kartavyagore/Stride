@@ -21,6 +21,7 @@ import { computeRelativeEffort } from "@/features/analytics/effort-score";
 import { decodePolyline, trimRouteForPrivacy } from "@/features/gps/engine";
 import {
   isNativeSharePlatform,
+  saveMediaFile,
   sharePosterImage,
 } from "@/features/share/native-share";
 import type { ActivitySummary, GpsPoint, JournalPhotoPin, UnitSystem } from "@/types/domain";
@@ -690,15 +691,23 @@ export function ShareCardButton({
     };
   }, [open]);
 
-  // Wait for Barlow Condensed / Barlow webfont before final canvas draw
+  // Wait for Barlow Condensed / Barlow webfont before final canvas draw (with 1.5s timeout so offline never hangs)
   React.useEffect(() => {
     if (!open || typeof document === "undefined") return;
     let active = true;
-    document.fonts?.ready.then(() => {
+    const timeoutId = window.setTimeout(() => {
       if (active) setFontsLoaded(true);
-    });
+    }, 1500);
+    document.fonts?.ready
+      .then(() => {
+        if (active) setFontsLoaded(true);
+      })
+      .catch(() => {
+        if (active) setFontsLoaded(true);
+      });
     return () => {
       active = false;
+      window.clearTimeout(timeoutId);
     };
   }, [open]);
 
@@ -747,10 +756,60 @@ export function ShareCardButton({
     });
   }, [open, activity, points, unit, format, style, accent, privacyTrim, privacyRadiusMeters, bgImage, fontsLoaded]);
 
-  const getPosterBlob = async (): Promise<Blob | null> => {
+  const getPosterBlob = async (): Promise<{ blob: Blob | null; tainted?: boolean; error?: string }> => {
     const canvas = canvasRef.current;
-    if (!canvas) return null;
-    return new Promise((resolve) => canvas.toBlob((blob) => resolve(blob), "image/png"));
+    if (!canvas) return { blob: null, error: "Poster preview is not ready yet." };
+
+    // Ensure the canvas has rendered at least once before exporting
+    if (canvas.width === 0 || canvas.height === 0) {
+      renderPosterToCanvas(canvas, activity, points, {
+        unit,
+        format,
+        style,
+        accent,
+        privacyTrim,
+        privacyRadiusMeters,
+        bgImage,
+      });
+    }
+
+    if (canvas.width === 0 || canvas.height === 0) {
+      return { blob: null, error: "Poster canvas could not be initialized." };
+    }
+
+    return new Promise((resolve) => {
+      try {
+        canvas.toBlob((blob) => {
+          if (!blob || blob.size === 0) {
+            resolve({ blob: null, error: "Poster rendered empty (0 bytes)." });
+            return;
+          }
+          resolve({ blob });
+        }, "image/png");
+      } catch (err) {
+        const isSecurityError =
+          (err instanceof DOMException && err.name === "SecurityError") ||
+          /tainted|security/i.test(err instanceof Error ? err.message : String(err));
+        resolve({
+          blob: null,
+          tainted: isSecurityError,
+          error: isSecurityError
+            ? "Background photo blocked export due to CORS. Try picking a photo from your phone or using Topo Card."
+            : err instanceof Error
+              ? err.message
+              : "Failed to export poster image.",
+        });
+      }
+    });
+  };
+
+  const handleTaintedRecovery = (error?: string) => {
+    setBgImage(null);
+    setBgPhotoUrl(null);
+    toast.error(
+      error ||
+        "Selected photo blocked canvas export (CORS). Switched off background photo — tap Download/Share again or pick a local photo."
+    );
   };
 
   const handlePickBackgroundPhoto = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -770,9 +829,13 @@ export function ShareCardButton({
   const handleRealShare = async (hint?: string) => {
     setBusy(true);
     try {
-      const blob = await getPosterBlob();
+      const { blob, tainted, error } = await getPosterBlob();
+      if (tainted) {
+        handleTaintedRecovery(error);
+        return;
+      }
       if (!blob) {
-        toast.error("Poster failed to render. Please try again.");
+        toast.error(error || "Poster failed to render. Please try again.");
         return;
       }
 
@@ -828,23 +891,32 @@ export function ShareCardButton({
     window.open(url, "_blank", "noopener,noreferrer");
 
     void navigator.clipboard?.writeText(shareCaption).catch(() => {});
-    const blob = await getPosterBlob();
+    const { blob, tainted, error } = await getPosterBlob();
+    if (tainted) {
+      handleTaintedRecovery(error);
+      return;
+    }
     if (blob) {
-      const objUrl = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.download = `stride-ai-${style}-${activity.id.slice(0, 8)}.png`;
-      link.href = objUrl;
-      link.click();
-      window.setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
+      await saveMediaFile({
+        blob,
+        filename: `stride-ai-${style}-${activity.id.slice(0, 8)}.png`,
+        mimeType: "image/png",
+        title: activity.title,
+        text: shareCaption,
+      });
     }
   };
 
   const handleCopyImage = async () => {
     setBusy(true);
     try {
-      const blob = await getPosterBlob();
+      const { blob, tainted, error } = await getPosterBlob();
+      if (tainted) {
+        handleTaintedRecovery(error);
+        return;
+      }
       if (!blob || typeof ClipboardItem === "undefined") {
-        toast.error("Image clipboard copy isn't supported here — tap Download PNG.");
+        toast.error(error || "Image clipboard copy isn't supported here — tap Download PNG.");
         return;
       }
       await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
@@ -872,15 +944,40 @@ export function ShareCardButton({
   };
 
   const handleDownload = async () => {
-    const blob = await getPosterBlob();
-    if (!blob) return;
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.download = `stride-ai-${style}-${activity.id.slice(0, 8)}.png`;
-    link.href = url;
-    link.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-    toast.success("High-res PNG saved!");
+    setBusy(true);
+    try {
+      const { blob, tainted, error } = await getPosterBlob();
+      if (tainted) {
+        handleTaintedRecovery(error);
+        return;
+      }
+      if (!blob) {
+        toast.error(error || "Poster failed to render. Please try again.");
+        return;
+      }
+      const filename = `stride-ai-${style}-${activity.id.slice(0, 8)}.png`;
+      const result = await saveMediaFile({
+        blob,
+        filename,
+        mimeType: "image/png",
+        title: activity.title,
+        text: shareCaption,
+      });
+      if (result.method === "cancelled") {
+        return;
+      }
+      if (!result.ok) {
+        toast.error(result.error || "Could not save poster image.");
+        return;
+      }
+      toast.success(
+        result.method === "capacitor_native"
+          ? "Ready to save or share poster!"
+          : "High-res PNG saved!"
+      );
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -1002,7 +1099,12 @@ export function ShareCardButton({
                               }`}
                             >
                               {/* eslint-disable-next-line @next/next/no-img-element */}
-                              <img src={p.url} alt="" className="h-full w-full object-cover" />
+                              <img
+                                src={p.url}
+                                alt=""
+                                crossOrigin="anonymous"
+                                className="h-full w-full object-cover"
+                              />
                             </button>
                           ))}
                         </div>
@@ -1122,9 +1224,15 @@ export function ShareCardButton({
                     </Button>
                   </div>
 
-                  <Button variant="ghost" size="sm" className="w-full" onClick={() => void handleDownload()}>
-                    <Download className="h-4 w-4" />
-                    Download High-Res PNG
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="w-full"
+                    disabled={busy}
+                    onClick={() => void handleDownload()}
+                  >
+                    {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+                    {isNative ? "Save / Export High-Res PNG" : "Download High-Res PNG"}
                   </Button>
                 </div>
               </div>

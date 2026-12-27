@@ -10,10 +10,33 @@ export interface RealShareResult {
   error?: string;
 }
 
-function blobToBase64(blob: Blob): Promise<string> {
+const OBJECT_URL_REVOKE_DELAY_MS = 10_000;
+const CHUNK_BASE64_THRESHOLD_BYTES = 2 * 1024 * 1024;
+const MAX_DOCUMENTS_SAVE_BYTES = 12 * 1024 * 1024;
+
+function arrayBufferToBase64Chunked(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000; // 32 KiB chunks keep call stack & peak memory bounded
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    let binary = "";
+    for (let j = 0; j < slice.length; j++) {
+      binary += String.fromCharCode(slice[j]);
+    }
+    parts.push(binary);
+  }
+  return btoa(parts.join(""));
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  if (blob.size > CHUNK_BASE64_THRESHOLD_BYTES) {
+    const buffer = await blob.arrayBuffer();
+    return arrayBufferToBase64Chunked(buffer);
+  }
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error("Failed to read image data."));
+    reader.onerror = () => reject(new Error("Failed to read file data."));
     reader.onloadend = () => {
       const result = typeof reader.result === "string" ? reader.result : "";
       const commaIdx = result.indexOf(",");
@@ -28,10 +51,143 @@ function triggerBrowserDownload(blob: Blob, filename: string): void {
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
+  a.rel = "noopener";
+  a.style.display = "none";
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  // Keep object URL alive longer so slow mobile Chrome downloads don't abort mid-read
+  window.setTimeout(() => URL.revokeObjectURL(url), OBJECT_URL_REVOKE_DELAY_MS);
+}
+
+/**
+ * Sanitizes a filename so native Filesystem writes never break on path separators
+ * or unexpected characters across Android/iOS.
+ */
+function sanitizeFilename(filename: string): string {
+  const cleaned = filename
+    .trim()
+    .replace(/[/\\:*?"<>|]+/g, "-")
+    .replace(/\s+/g, "-");
+  return cleaned || "stride-ai-file";
+}
+
+function safeCanShareFiles(file: File): boolean {
+  if (typeof navigator === "undefined" || typeof navigator.canShare !== "function") {
+    return false;
+  }
+  try {
+    return navigator.canShare({ files: [file] });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Universal real file saver/exporter across Capacitor Android/iOS APK and browsers.
+ *
+ * - On **Capacitor native**: Android WebView silently ignores `<a download>` on `blob:`/`data:`
+ *   URLs. So we encode the blob to base64 (chunked for large videos), optionally attempt
+ *   saving small/medium images to `Directory.Documents/STRIDE-AI/` when `preferDocuments` is
+ *   requested, and fall back seamlessly to `Directory.Cache` + native `Share.share()` sheet
+ *   (where the user can save to Files/Photos or send to WhatsApp/Instagram/Drive/etc.).
+ * - On **Web**: triggers a real `<a download>` with a 10s object-URL lifetime so slow mobile
+ *   browsers never abort prematurely.
+ */
+export async function saveMediaFile(params: {
+  blob: Blob;
+  filename: string;
+  mimeType: string;
+  title: string;
+  text?: string;
+  preferDocuments?: boolean;
+}): Promise<RealShareResult> {
+  const { blob, mimeType, title, text, preferDocuments = false } = params;
+  const filename = sanitizeFilename(params.filename);
+
+  if (!blob || blob.size === 0) {
+    return {
+      method: "download",
+      ok: false,
+      error: "File is empty (0 bytes) — nothing to save.",
+    };
+  }
+
+  // 1. Native Android/iOS Capacitor APK
+  if (typeof window !== "undefined" && Capacitor.isNativePlatform()) {
+    let base64Data: string;
+    try {
+      base64Data = await blobToBase64(blob);
+    } catch (err) {
+      return {
+        method: "capacitor_native",
+        ok: false,
+        error: err instanceof Error ? err.message : "Failed to prepare file data.",
+      };
+    }
+
+    // Optional direct save to Documents for small/medium images (falls back cleanly if scoped storage rejects)
+    if (
+      preferDocuments &&
+      mimeType.startsWith("image/") &&
+      blob.size <= MAX_DOCUMENTS_SAVE_BYTES
+    ) {
+      try {
+        await Filesystem.writeFile({
+          path: `STRIDE-AI/${filename}`,
+          data: base64Data,
+          directory: Directory.Documents,
+          recursive: true,
+        });
+        return { method: "capacitor_native", ok: true };
+      } catch {
+        // Scoped storage or permission rejection — fall through to Cache + Share Sheet
+      }
+    }
+
+    try {
+      const written = await Filesystem.writeFile({
+        path: filename,
+        data: base64Data,
+        directory: Directory.Cache,
+        recursive: true,
+      });
+
+      await Share.share({
+        title,
+        ...(text ? { text } : {}),
+        files: [written.uri],
+        dialogTitle: `Save or share ${title}`,
+      });
+
+      return { method: "capacitor_native", ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/cancel|dismiss|abort/i.test(msg)) {
+        return { method: "cancelled", ok: false };
+      }
+      return {
+        method: "capacitor_native",
+        ok: false,
+        error:
+          msg ||
+          "Native Android file save/share failed. Ensure the APK includes @capacitor/filesystem and @capacitor/share.",
+      };
+    }
+  }
+
+  // 2. Web / PWA browsers: real anchor download with safe 10s object-URL lifetime
+  try {
+    const typedBlob = blob.type ? blob : new Blob([blob], { type: mimeType });
+    triggerBrowserDownload(typedBlob, filename);
+    return { method: "download", ok: true };
+  } catch (err) {
+    return {
+      method: "download",
+      ok: false,
+      error: err instanceof Error ? err.message : "Could not save file.",
+    };
+  }
 }
 
 /**
@@ -49,7 +205,18 @@ export async function sharePosterImage(params: {
   title: string;
   text: string;
 }): Promise<RealShareResult> {
-  const { blob, filename, title, text } = params;
+  const { blob, title, text } = params;
+  const filename = sanitizeFilename(params.filename);
+
+  if (!blob || blob.size === 0) {
+    return {
+      method: "download",
+      ok: false,
+      error: "Poster image is empty (0 bytes). Please wait a moment and try again.",
+    };
+  }
+
+  const mimeType = blob.type || "image/png";
 
   // 1. Native Android/iOS Capacitor Share Sheet (REAL file attachment!)
   if (typeof window !== "undefined" && Capacitor.isNativePlatform()) {
@@ -83,11 +250,11 @@ export async function sharePosterImage(params: {
     }
   }
 
-  // 2. Web Share API Level 2 with real PNG file attachment
+  // 2. Web Share API Level 2 with real file attachment
   if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
-    const file = new File([blob], filename, { type: "image/png" });
+    const file = new File([blob], filename, { type: mimeType });
     try {
-      if (typeof navigator.canShare === "function" && navigator.canShare({ files: [file] })) {
+      if (safeCanShareFiles(file)) {
         await navigator.share({ title, text, files: [file] });
         return { method: "web_share_file", ok: true };
       }
@@ -99,7 +266,7 @@ export async function sharePosterImage(params: {
     }
   }
 
-  // 3. Honest fallback: real PNG download on desktop / browsers without file-share support
+  // 3. Honest fallback: real download on desktop / browsers without file-share support
   try {
     triggerBrowserDownload(blob, filename);
     return { method: "download", ok: true };

@@ -33,6 +33,9 @@ function toNullableNumber(val: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+const SOCIAL_ACTIVITY_SELECT =
+  "id,user_id,client_session_id,title,description,sport_type,status,visibility,source,started_at,ended_at,elapsed_time_sec,moving_time_sec,paused_time_sec,distance_meters,elevation_gain_m,elevation_loss_m,min_altitude_m,max_altitude_m,avg_speed_mps,max_speed_mps,avg_pace_sec_per_km,best_pace_sec_per_km,avg_heart_rate,max_heart_rate,estimated_calories,summary_polyline,point_count,filtered_point_count,gps_quality_score,missing_data_notes,created_at,updated_at,rpe,gear_id,weather_data,grade_adjusted_pace_sec_per_km,trimp_load,hr_zone_seconds,aerobic_efficiency,cardiac_drift_pct,profiles(id,username,display_name,avatar_url,privacy_zone_meters)" as const;
+
 export async function getSocialFeed(
   viewerUserId: string,
   limit = 25
@@ -44,9 +47,7 @@ export async function getSocialFeed(
 
   const { data, error } = await supabase
     .from("activities")
-    .select(
-      "*, profiles(id, username, display_name, avatar_url, privacy_zone_meters)"
-    )
+    .select(SOCIAL_ACTIVITY_SELECT)
     .eq("status", "completed")
     .order("started_at", { ascending: false })
     .limit(safeLimit);

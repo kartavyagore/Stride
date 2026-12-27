@@ -1,3 +1,4 @@
+import { cache } from "react";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import type { Profile, UnitSystem, VisibilityLevel } from "@/types/domain";
 
@@ -21,16 +22,22 @@ function mapProfile(row: Record<string, unknown>): Profile {
   };
 }
 
-export async function getUserProfile(userId: string): Promise<Profile | null> {
+/**
+ * Per-request memoized profile loader via React `cache()`.
+ * Shares ONE database query between layout.tsx and page.tsx on every navigation.
+ */
+export const getUserProfile = cache(async (userId: string): Promise<Profile | null> => {
   const supabase = await createSupabaseServerClient();
   if (!supabase) return null;
 
   const { data, error } = await supabase
     .from("profiles")
-    .select("*")
+    .select(
+      "id, username, display_name, avatar_url, bio, city, country, preferred_unit, max_heart_rate, resting_heart_rate, weight_kg, privacy_default, privacy_zone_meters, created_at, updated_at"
+    )
     .eq("id", userId)
     .maybeSingle();
 
   if (error || !data) return null;
   return mapProfile(data as Record<string, unknown>);
-}
+});

@@ -5,15 +5,19 @@ import type { Map as MapLibreMap, Marker } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import {
   Camera,
+  Download,
+  Loader2,
   Pause,
   Play,
   RotateCcw,
+  Share2,
   Video,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { GPS_GAP_THRESHOLD_SEC, haversineDistanceMeters } from "@/features/gps/engine";
+import { saveMediaFile } from "@/features/share/native-share";
 import { getMapStyleUrl } from "@/lib/env";
 import type { GpsPoint, JournalPhotoPin, UnitSystem } from "@/types/domain";
 import {
@@ -55,6 +59,32 @@ function computeBearingDeg(
 function lerpBearing(fromDeg: number, toDeg: number, t: number): number {
   let diff = ((toDeg - fromDeg + 540) % 360) - 180;
   return (fromDeg + diff * t + 360) % 360;
+}
+
+function slugifyFilename(title: string): string {
+  const cleaned = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return cleaned ? `stride-${cleaned}-3d-flyover` : "stride-ai-3d-flyover";
+}
+
+function stopMediaStream(stream: MediaStream | null) {
+  if (!stream) return;
+  try {
+    stream.getTracks().forEach((track) => track.stop());
+  } catch {
+    // ignore track cleanup errors
+  }
+}
+
+interface ReadyVideo {
+  blob: Blob;
+  filename: string;
+  mimeType: string;
+  fileExt: string;
+  sizeLabel: string;
 }
 
 const EMPTY_PHOTOS: JournalPhotoPin[] = [];
@@ -183,6 +213,9 @@ export function Flyover3DModal({
   const rafRef = React.useRef<number | null>(null);
   const lastTickRef = React.useRef<number>(0);
   const recorderRef = React.useRef<MediaRecorder | null>(null);
+  const captureStreamRef = React.useRef<MediaStream | null>(null);
+  const recordSpeedFpsRef = React.useRef<number | null>(null);
+  const finishStopTimerRef = React.useRef<number | null>(null);
 
   const frames = React.useMemo(
     () => buildFlyoverFrames(points, fallbackCoords),
@@ -195,11 +228,45 @@ export function Flyover3DModal({
   const [speedMult, setSpeedMult] = React.useState<1 | 2 | 4>(1);
   const [progressIdx, setProgressIdx] = React.useState(0);
   const [recordingVideo, setRecordingVideo] = React.useState(false);
+  const [savingVideo, setSavingVideo] = React.useState(false);
+  const [readyVideo, setReadyVideo] = React.useState<ReadyVideo | null>(null);
 
   const progressFloatRef = React.useRef(0);
   const lastRenderedIdxRef = React.useRef(0);
   const cancelRecordingRef = React.useRef(false);
   const currentFrame = frames[Math.min(frames.length - 1, Math.max(0, progressIdx))] ?? null;
+
+  const stopRecorderCleanly = React.useCallback((cancel: boolean) => {
+    if (finishStopTimerRef.current !== null) {
+      window.clearTimeout(finishStopTimerRef.current);
+      finishStopTimerRef.current = null;
+    }
+    cancelRecordingRef.current = cancel;
+    recordSpeedFpsRef.current = null;
+    const rec = recorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      try {
+        if (rec.state === "recording" && typeof rec.requestData === "function") {
+          rec.requestData();
+        }
+      } catch {
+        // ignore requestData errors on older WebViews
+      }
+      try {
+        rec.stop();
+      } catch {
+        stopMediaStream(captureStreamRef.current);
+        captureStreamRef.current = null;
+        recorderRef.current = null;
+        setRecordingVideo(false);
+      }
+    } else if (cancel) {
+      stopMediaStream(captureStreamRef.current);
+      captureStreamRef.current = null;
+      recorderRef.current = null;
+      setRecordingVideo(false);
+    }
+  }, []);
 
   // Escape key & body scroll lock while modal is open
   React.useEffect(() => {
@@ -229,9 +296,13 @@ export function Flyover3DModal({
     setMapReady(false);
     setMapError(null);
     setProgressIdx(0);
+    setReadyVideo(null);
+    setRecordingVideo(false);
+    setSavingVideo(false);
     progressFloatRef.current = 0;
     lastRenderedIdxRef.current = 0;
     cancelRecordingRef.current = false;
+    recordSpeedFpsRef.current = null;
     setPlaying(true);
 
     async function init() {
@@ -255,12 +326,17 @@ export function Flyover3DModal({
           if (!disposed && !mapRef.current) {
             setMapError("Map tiles took too long to load (offline or blocked).");
           }
-        }, 12_000);
+        }, 15_000);
 
-        map.on("error", (e) => {
-          if (!disposed && !mapRef.current && e?.error) {
+        // Only abort if the style itself fails catastrophically (ignore individual missing tiles)
+        map.on("style.error", () => {
+          if (!disposed && !mapRef.current) {
             setMapError("Unable to load 3D map style. Check your connection and try again.");
           }
+        });
+
+        map.on("error", () => {
+          // Keep rendering gracefully if an individual tile/glyph fails offline
         });
 
         map.on("load", () => {
@@ -394,7 +470,12 @@ export function Flyover3DModal({
     return () => {
       disposed = true;
       cancelRecordingRef.current = true;
+      recordSpeedFpsRef.current = null;
       if (loadFallbackTimer !== null) window.clearTimeout(loadFallbackTimer);
+      if (finishStopTimerRef.current !== null) {
+        window.clearTimeout(finishStopTimerRef.current);
+        finishStopTimerRef.current = null;
+      }
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       if (recorderRef.current && recorderRef.current.state !== "inactive") {
         try {
@@ -404,6 +485,8 @@ export function Flyover3DModal({
         }
       }
       recorderRef.current = null;
+      stopMediaStream(captureStreamRef.current);
+      captureStreamRef.current = null;
       photoMarkersRef.current.forEach((m) => m.remove());
       photoMarkersRef.current = [];
       markerRef.current?.remove();
@@ -448,6 +531,11 @@ export function Flyover3DModal({
         pitch: 64,
         zoom: 16.2,
       });
+
+      // Explicitly nudge WebGL compositor so captureStream(30) always receives a fresh frame
+      if (typeof map.triggerRepaint === "function") {
+        map.triggerRepaint();
+      }
     },
     [frames]
   );
@@ -471,11 +559,12 @@ export function Flyover3DModal({
     if (!open || !mapReady || !playing || frames.length < 2) return;
     lastTickRef.current = performance.now();
 
-    const framesPerSec = 10 * speedMult; // ~15-35s cinematic flyover at 1x
     const step = (now: number) => {
       const dtSec = Math.min(0.1, (now - lastTickRef.current) / 1000);
       lastTickRef.current = now;
 
+      // Use adaptive FPS while recording so short routes still produce a >= 3.5s playable clip
+      const framesPerSec = recordSpeedFpsRef.current ?? 10 * speedMult;
       const next = progressFloatRef.current + dtSec * framesPerSec;
       if (next >= frames.length - 1) {
         progressFloatRef.current = frames.length - 1;
@@ -484,7 +573,14 @@ export function Flyover3DModal({
         applyFrame(frames.length - 1);
         setPlaying(false);
         if (recorderRef.current && recorderRef.current.state !== "inactive") {
-          recorderRef.current.stop();
+          // Hold ~250ms on the final frame so the ending isn't abruptly cut before onstop
+          if (finishStopTimerRef.current !== null) {
+            window.clearTimeout(finishStopTimerRef.current);
+          }
+          finishStopTimerRef.current = window.setTimeout(() => {
+            finishStopTimerRef.current = null;
+            stopRecorderCleanly(false);
+          }, 250);
         }
         return;
       }
@@ -503,9 +599,13 @@ export function Flyover3DModal({
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
     };
-  }, [open, mapReady, playing, speedMult, frames.length, applyFrame]);
+  }, [open, mapReady, playing, speedMult, frames.length, applyFrame, stopRecorderCleanly]);
 
   const handleRestart = () => {
+    if (finishStopTimerRef.current !== null) {
+      window.clearTimeout(finishStopTimerRef.current);
+      finishStopTimerRef.current = null;
+    }
     progressFloatRef.current = 0;
     lastRenderedIdxRef.current = 0;
     setProgressIdx(0);
@@ -521,27 +621,91 @@ export function Flyover3DModal({
     applyFrame(val);
   };
 
+  const exportVideoBlob = React.useCallback(
+    async (video: ReadyVideo, fromAutoStop: boolean) => {
+      setSavingVideo(true);
+      try {
+        const res = await saveMediaFile({
+          blob: video.blob,
+          filename: video.filename,
+          mimeType: video.mimeType,
+          title: `${title} · 3D Flyover`,
+          text: `3D route flyover for ${title} recorded with STRIDE AI`,
+        });
+
+        if (res.method === "cancelled") {
+          toast.info("Video save cancelled — tap Download Video below to retry anytime.");
+          return;
+        }
+        if (!res.ok) {
+          toast.error(
+            res.error ||
+              "Could not auto-save video. Tap Download Video below to save it manually."
+          );
+          return;
+        }
+
+        if (res.method === "capacitor_native") {
+          toast.success(`3D Flyover ready (${video.sizeLabel}) — save or share from sheet.`);
+        } else if (fromAutoStop) {
+          toast.success(
+            `3D Flyover video ready (${video.sizeLabel}, .${video.fileExt})! Tap Download if blocked.`
+          );
+        } else {
+          toast.success(`3D Flyover saved (${video.sizeLabel}, .${video.fileExt})!`);
+        }
+      } catch (err) {
+        toast.error(
+          err instanceof Error
+            ? `Failed to save video: ${err.message}`
+            : "Failed to save video. Tap Download Video below to retry."
+        );
+      } finally {
+        setSavingVideo(false);
+      }
+    },
+    [title]
+  );
+
   const handleRecordVideo = () => {
     const map = mapRef.current;
     if (!map) return;
+
+    if (recordingVideo && recorderRef.current && recorderRef.current.state !== "inactive") {
+      stopRecorderCleanly(false);
+      return;
+    }
+
     const canvas = map.getCanvas();
     if (typeof canvas.captureStream !== "function" || typeof MediaRecorder === "undefined") {
       toast.error("Video recording isn't supported in this browser — use screen record instead.");
       return;
     }
 
-    if (recordingVideo && recorderRef.current && recorderRef.current.state !== "inactive") {
-      cancelRecordingRef.current = false;
-      recorderRef.current.stop();
+    let stream: MediaStream;
+    try {
+      stream = canvas.captureStream(30);
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === "SecurityError"
+          ? "Map tiles blocked canvas recording (CORS SecurityError). Use screen record instead."
+          : "Could not capture 3D map canvas on this device.";
+      toast.error(msg);
+      return;
+    }
+
+    if (stream.getVideoTracks().length === 0) {
+      stopMediaStream(stream);
+      toast.error("No video track available from the 3D map canvas.");
       return;
     }
 
     try {
-      const stream = canvas.captureStream(30);
       const candidates = [
         "video/webm;codecs=vp9",
         "video/webm;codecs=vp8",
         "video/webm",
+        "video/mp4;codecs=avc1",
         "video/mp4",
       ];
       const supportedMime = candidates.find(
@@ -549,35 +713,61 @@ export function Flyover3DModal({
       );
       const options = supportedMime ? { mimeType: supportedMime } : undefined;
       const recorder = new MediaRecorder(stream, options);
-      const resolvedType = recorder.mimeType || supportedMime || "video/webm";
+      const resolvedType = (recorder.mimeType || supportedMime || "video/webm").split(";")[0];
       const fileExt = resolvedType.includes("mp4") ? "mp4" : "webm";
+      const filename = `${slugifyFilename(title)}.${fileExt}`;
       const chunks: BlobPart[] = [];
       cancelRecordingRef.current = false;
+      setReadyVideo(null);
+
+      captureStreamRef.current = stream;
+      recorderRef.current = recorder;
 
       recorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) chunks.push(e.data);
       };
-      recorder.onerror = () => {
-        setRecordingVideo(false);
+      recorder.onerror = (event) => {
+        stopMediaStream(captureStreamRef.current);
+        captureStreamRef.current = null;
         recorderRef.current = null;
-        toast.error("Video recording encountered an error and stopped.");
+        recordSpeedFpsRef.current = null;
+        setRecordingVideo(false);
+        const detail =
+          (event as Event & { error?: { message?: string } }).error?.message ||
+          "Video encoder failed.";
+        toast.error(`Recording failed: ${detail}`);
       };
       recorder.onstop = () => {
-        setRecordingVideo(false);
+        stopMediaStream(captureStreamRef.current);
+        captureStreamRef.current = null;
         recorderRef.current = null;
+        recordSpeedFpsRef.current = null;
+        setRecordingVideo(false);
+
         // Skip downloading partial video if modal closed/reset mid-recording
-        if (cancelRecordingRef.current || chunks.length === 0) return;
+        if (cancelRecordingRef.current) return;
+
         const blob = new Blob(chunks, { type: resolvedType });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `stride-ai-3d-flyover.${fileExt}`;
-        a.click();
-        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-        toast.success(`3D Flyover video saved (.${fileExt})!`);
+        if (blob.size === 0) {
+          toast.error(
+            "Recording produced an empty 0-byte video on this device. Try again or use screen record."
+          );
+          return;
+        }
+
+        const sizeMb = blob.size / (1024 * 1024);
+        const sizeLabel =
+          sizeMb >= 1 ? `${sizeMb.toFixed(1)} MB` : `${Math.max(1, Math.round(blob.size / 1024))} KB`;
+        const video: ReadyVideo = { blob, filename, mimeType: resolvedType, fileExt, sizeLabel };
+        setReadyVideo(video);
+        void exportVideoBlob(video, true);
       };
 
-      recorderRef.current = recorder;
+      // Guarantee even short routes (e.g. 5–10 frames) record at least ~3.5s so output is playable
+      const minDurationSec = 3.5;
+      const targetDurationSec = Math.min(18, Math.max(minDurationSec, frames.length / 20));
+      recordSpeedFpsRef.current = Math.max(1, (frames.length - 1) / targetDurationSec);
+
       progressFloatRef.current = 0;
       lastRenderedIdxRef.current = 0;
       setProgressIdx(0);
@@ -585,14 +775,23 @@ export function Flyover3DModal({
       setSpeedMult(2);
       setPlaying(true);
       setRecordingVideo(true);
-      recorder.start();
+
+      // 250ms timeslice prevents empty/0-byte recordings on mobile Chrome & Android WebView
+      recorder.start(250);
       toast.info(
         `Recording 3D map trail (.${fileExt}) — overlay HUD & photo pins aren't captured by canvas export.`
       );
-    } catch {
-      setRecordingVideo(false);
+    } catch (err) {
+      stopMediaStream(stream);
+      captureStreamRef.current = null;
       recorderRef.current = null;
-      toast.error("Could not start video recording on this device.");
+      recordSpeedFpsRef.current = null;
+      setRecordingVideo(false);
+      toast.error(
+        err instanceof Error && err.name === "SecurityError"
+          ? "Map tiles blocked video export (CORS SecurityError). Use screen record instead."
+          : "Could not start video recording on this device."
+      );
     }
   };
 
@@ -620,16 +819,24 @@ export function Flyover3DModal({
             size="sm"
             variant={recordingVideo ? "destructive" : "secondary"}
             onClick={handleRecordVideo}
-            disabled={!mapReady}
+            disabled={!mapReady || savingVideo}
           >
-            <Video className="h-3.5 w-3.5" />
-            {recordingVideo ? "Stop & Save" : "Save Video"}
+            {savingVideo ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Video className="h-3.5 w-3.5" />
+            )}
+            {savingVideo
+              ? "Saving…"
+              : recordingVideo
+                ? "Stop & Save"
+                : "Save Video"}
           </Button>
           <Button
             size="icon"
             variant="secondary"
             onClick={() => {
-              cancelRecordingRef.current = true;
+              stopRecorderCleanly(true);
               onClose();
             }}
             aria-label="Close 3D flyover"
@@ -662,6 +869,30 @@ export function Flyover3DModal({
 
       {/* Bottom Live Telemetry HUD + Controls */}
       <div className="pb-safe absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-4 pb-5 pt-10">
+        {readyVideo && !recordingVideo && (
+          <div className="mx-auto mb-3 flex max-w-2xl flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/40 bg-accent/15 px-3 py-2 text-xs text-emerald-100 backdrop-blur-md">
+            <span className="font-semibold">
+              Video ready ({readyVideo.sizeLabel}, .{readyVideo.fileExt})
+            </span>
+            <Button
+              size="sm"
+              variant="accent"
+              disabled={savingVideo}
+              onClick={() => void exportVideoBlob(readyVideo, false)}
+            >
+              {savingVideo ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <>
+                  <Download className="h-3.5 w-3.5" />
+                  <Share2 className="h-3.5 w-3.5" />
+                </>
+              )}
+              {savingVideo ? "Saving…" : "Download / Share Ready Video"}
+            </Button>
+          </div>
+        )}
+
         {currentFrame && (
           <div className="mx-auto mb-4 grid max-w-2xl grid-cols-4 gap-2 text-center">
             <div className="rounded-xl border border-white/10 bg-black/50 p-2 backdrop-blur-md">

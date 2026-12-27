@@ -26,8 +26,11 @@ export default async function ReadinessPage() {
   const { user, supabase } = await getAuthenticatedUser();
   if (!user || !supabase) return null;
 
+  // 42 displayed days + 84 warmup days = 126 days (bounded query instead of scanning history)
+  const fromIso = new Date(Date.now() - 130 * 86_400_000).toISOString();
+
   const [activities, checkinsRes, healthRes] = await Promise.all([
-    listUserActivities(user.id, { limit: 200 }),
+    listUserActivities(user.id, { fromIso, limit: 250 }),
     supabase
       .from("readiness_checkins")
       .select("checkin_date, sleep_hours, resting_heart_rate, mood, soreness, energy")

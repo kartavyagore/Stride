@@ -2,7 +2,7 @@ import { startOfMonth, startOfWeek, startOfYear } from "date-fns";
 import { GoalsClient, type GoalRow } from "@/components/goals/goals-client";
 import { isSupabaseConfigured } from "@/lib/env";
 import { getAuthenticatedUser } from "@/lib/supabase/server";
-import { listUserActivities } from "@/services/activities";
+import { listAllUserActivities } from "@/services/activities";
 import { getUserProfile } from "@/services/profile";
 
 const KM_PER_MI = 1.609344;
@@ -27,22 +27,26 @@ export default async function GoalsPage() {
   const { user, supabase } = await getAuthenticatedUser();
   if (!user || !supabase) return null;
 
-  const [profile, { data: goals }, activities] = await Promise.all([
-    getUserProfile(user.id),
-    supabase
-      .from("user_goals")
-      .select("*")
-      .eq("user_id", user.id)
-      .eq("is_active", true)
-      .order("created_at", { ascending: false }),
-    listUserActivities(user.id, { limit: 300 }),
-  ]);
-
-  const preferredUnit = profile?.preferredUnit ?? "km";
   const now = new Date();
   const weekStart = startOfWeek(now, { weekStartsOn: 1 }).getTime();
   const monthStart = startOfMonth(now).getTime();
   const yearStart = startOfYear(now).getTime();
+  const earliestIso = new Date(Math.min(weekStart, monthStart, yearStart)).toISOString();
+
+  const [profile, { data: goals }, activities] = await Promise.all([
+    getUserProfile(user.id),
+    supabase
+      .from("user_goals")
+      .select(
+        "id, title, sport_type, goal_type, period, target_value, unit, is_active, created_at"
+      )
+      .eq("user_id", user.id)
+      .eq("is_active", true)
+      .order("created_at", { ascending: false }),
+    listAllUserActivities(user.id, { fromIso: earliestIso }),
+  ]);
+
+  const preferredUnit = profile?.preferredUnit ?? "km";
 
   const enriched: GoalRow[] = (goals ?? []).map((g) => {
     const startMs =

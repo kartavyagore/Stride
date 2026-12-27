@@ -74,6 +74,24 @@ export function AppShell({
   const router = useRouter();
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
   const [pinEnabled, setPinEnabled] = React.useState(false);
+  const [pendingHref, setPendingHref] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    setPendingHref(null);
+  }, [pathname]);
+
+  const isRouteActive = (href: string) => {
+    if (pendingHref) {
+      return pendingHref === href || (href !== "/dashboard" && pendingHref.startsWith(`${href}/`));
+    }
+    return pathname === href || (href !== "/dashboard" && pathname.startsWith(`${href}/`));
+  };
+
+  const handleNavClick = (href: string) => {
+    if (href !== pathname) {
+      setPendingHref(href);
+    }
+  };
 
   React.useEffect(() => {
     setPinEnabled(Boolean(userId && hasPinLock(userId)));
@@ -141,20 +159,21 @@ export function AppShell({
 
         <nav className="flex-1 space-y-1 overflow-y-auto p-3" aria-label="Primary">
           {SIDEBAR_ITEMS.map((item) => {
-            const active =
-              pathname === item.href ||
-              (item.href !== "/dashboard" && pathname.startsWith(`${item.href}/`));
+            const active = isRouteActive(item.href);
             const Icon = item.icon;
             return (
               <Link
                 key={item.href}
                 href={item.href}
+                prefetch={true}
+                onClick={() => handleNavClick(item.href)}
                 className={cn(
                   "flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-all",
                   item.highlight && !active && "bg-primary/10 text-orange-300 ring-1 ring-primary/25 hover:bg-primary/20",
                   active
                     ? "bg-primary text-white shadow-md shadow-primary/20"
-                    : !item.highlight && "text-muted-foreground hover:bg-card hover:text-foreground"
+                    : !item.highlight && "text-muted-foreground hover:bg-card hover:text-foreground",
+                  pendingHref === item.href && "opacity-90"
                 )}
               >
                 <Icon className="h-4 w-4 shrink-0" />
@@ -253,17 +272,19 @@ export function AppShell({
             </div>
             <nav className="mt-3 flex-1 space-y-1 overflow-y-auto">
               {SIDEBAR_ITEMS.map((item) => {
-                const active =
-                  pathname === item.href ||
-                  (item.href !== "/dashboard" && pathname.startsWith(`${item.href}/`));
+                const active = isRouteActive(item.href);
                 const Icon = item.icon;
                 return (
                   <Link
                     key={item.href}
                     href={item.href}
-                    onClick={() => setMobileMenuOpen(false)}
+                    prefetch={true}
+                    onClick={() => {
+                      handleNavClick(item.href);
+                      setMobileMenuOpen(false);
+                    }}
                     className={cn(
-                      "flex min-h-[44px] items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium",
+                      "flex min-h-[44px] items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-colors",
                       active ? "bg-primary text-white" : "text-muted-foreground hover:bg-card hover:text-foreground"
                     )}
                   >
@@ -320,9 +341,7 @@ export function AppShell({
       >
         <div className="mx-auto grid max-w-md grid-cols-5 items-end px-2 pt-2">
           {MOBILE_TABS.map((tab) => {
-            const active =
-              pathname === tab.href ||
-              (tab.href !== "/dashboard" && pathname.startsWith(`${tab.href}/`));
+            const active = isRouteActive(tab.href);
             const Icon = tab.icon;
 
             if (tab.primary) {
@@ -330,6 +349,8 @@ export function AppShell({
                 <Link
                   key={tab.href}
                   href={tab.href}
+                  prefetch={true}
+                  onClick={() => handleNavClick(tab.href)}
                   className="flex flex-col items-center gap-1 pb-1"
                   aria-label="Record live GPS activity"
                 >
@@ -352,6 +373,8 @@ export function AppShell({
               <Link
                 key={tab.href}
                 href={tab.href}
+                prefetch={true}
+                onClick={() => handleNavClick(tab.href)}
                 className={cn(
                   "flex min-h-[44px] flex-col items-center justify-center gap-1 pb-1 text-[10px] font-medium transition-colors",
                   active ? "text-primary" : "text-muted-foreground"
