@@ -206,7 +206,7 @@ export function PinLockGate({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [locked, handleDigit, handleBack, handleClear]);
 
-  // Avoid flashing private dashboard data while checking lock state on client mount
+  // Avoid hydration mismatch and prevent flashing private data before checking optional PIN state
   if (!ready && userId) {
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-background">

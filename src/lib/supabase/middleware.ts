@@ -145,6 +145,19 @@ export async function updateSession(request: NextRequest) {
     }
   }
 
+  // Skip the marketing landing page: send signed-in users straight to Overview (/dashboard)
+  // and signed-out visitors directly to /login.
+  if (pathname === "/") {
+    const url = request.nextUrl.clone();
+    url.pathname = user ? "/dashboard" : "/login";
+    url.search = "";
+    const redirectRes = NextResponse.redirect(url);
+    supabaseResponse.cookies.getAll().forEach((c) => {
+      redirectRes.cookies.set(c);
+    });
+    return redirectRes;
+  }
+
   if (isProtected && !user) {
     const url = request.nextUrl.clone();
     url.pathname = "/login";
