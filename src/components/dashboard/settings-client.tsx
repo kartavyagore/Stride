@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { Download, Loader2, Save, Shield, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { PinLockSettings } from "@/components/settings/pin-lock-settings";
+import { SecurityDevicesSettings } from "@/components/settings/security-devices-settings";
 import { lockPinSession } from "@/lib/security/pin-lock";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { Button } from "@/components/ui/button";
@@ -227,6 +228,8 @@ export function SettingsClient({
           </form>
         </CardContent>
       </Card>
+
+      <SecurityDevicesSettings userId={userId} />
 
       <PinLockSettings userId={userId} />
 

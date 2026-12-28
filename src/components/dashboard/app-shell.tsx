@@ -123,7 +123,7 @@ export function AppShell({
     if (supabase) {
       await supabase.auth.signOut();
     }
-    await fetch("/api/auth/session-mark", { method: "DELETE" }).catch(() => {});
+    await fetch("/api/auth/session-mark?revokeDevice=1", { method: "DELETE" }).catch(() => {});
     router.push("/login");
     router.refresh();
   };

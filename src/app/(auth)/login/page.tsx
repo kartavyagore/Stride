@@ -3,8 +3,20 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AlertCircle, Delete, Loader2, Lock, ShieldAlert } from "lucide-react";
+import {
+  browserSupportsWebAuthn,
+  startAuthentication,
+} from "@simplewebauthn/browser";
+import {
+  AlertCircle,
+  Delete,
+  Fingerprint,
+  Loader2,
+  Lock,
+  ShieldAlert,
+} from "lucide-react";
 import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
 import { sanitizeNextPath } from "@/lib/validation/schemas";
 import { cn } from "@/lib/utils";
 
@@ -17,7 +29,12 @@ function PasscodeLoginInner() {
   const sessionReason = searchParams.get("reason");
 
   const [length, setLength] = React.useState(4);
+  const [trustedDays, setTrustedDays] = React.useState(90);
   const [configured, setConfigured] = React.useState<boolean | null>(null);
+  const [passkeyAvailable, setPasskeyAvailable] = React.useState(false);
+  const [webAuthnSupported, setWebAuthnSupported] = React.useState(false);
+  const [passkeyLoading, setPasskeyLoading] = React.useState(false);
+
   const [passcode, setPasscode] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -28,23 +45,81 @@ function PasscodeLoginInner() {
   const submittingRef = React.useRef(false);
 
   React.useEffect(() => {
+    setWebAuthnSupported(browserSupportsWebAuthn());
     let active = true;
-    fetch("/api/auth/passcode", { cache: "no-store" })
-      .then((res) => res.json())
-      .then((data: { configured?: boolean; length?: number }) => {
-        if (!active) return;
-        setConfigured(Boolean(data.configured));
-        if (typeof data.length === "number" && data.length >= 4 && data.length <= 8) {
-          setLength(data.length);
+
+    Promise.all([
+      fetch("/api/auth/passcode", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
+      fetch("/api/auth/passkey/status", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
+    ]).then(([pc, pk]) => {
+      if (!active) return;
+      if (pc) {
+        setConfigured(Boolean(pc.configured));
+        if (typeof pc.length === "number" && pc.length >= 4 && pc.length <= 8) {
+          setLength(pc.length);
         }
-      })
-      .catch(() => {
-        if (active) setConfigured(false);
-      });
+        if (typeof pc.trustedDeviceDays === "number" && pc.trustedDeviceDays >= 7) {
+          setTrustedDays(pc.trustedDeviceDays);
+        }
+      } else {
+        setConfigured(false);
+      }
+      if (pk) {
+        setPasskeyAvailable(Boolean(pk.available));
+        if (typeof pk.trustedDeviceDays === "number" && pk.trustedDeviceDays >= 7) {
+          setTrustedDays(pk.trustedDeviceDays);
+        }
+      }
+    });
+
     return () => {
       active = false;
     };
   }, []);
+
+  const handlePasskeyLogin = React.useCallback(async () => {
+    if (passkeyLoading || submittingRef.current) return;
+    setPasskeyLoading(true);
+    setError(null);
+    try {
+      const optRes = await fetch("/api/auth/passkey/login/options", {
+        method: "POST",
+      });
+      const options = await optRes.json();
+      if (!optRes.ok) {
+        setError(options.error || "Could not start fingerprint sign-in.");
+        return;
+      }
+
+      const assertion = await startAuthentication({ optionsJSON: options });
+
+      const verifyRes = await fetch("/api/auth/passkey/login/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(assertion),
+      });
+      const data = (await verifyRes.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+      };
+
+      if (!verifyRes.ok || !data.ok) {
+        setError(data.error || "Fingerprint verification failed. Use backup passcode.");
+        return;
+      }
+
+      toast.success(`Unlocked — trusted device stays signed in for ${trustedDays} days.`);
+      router.push(nextPath);
+      router.refresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/cancel|abort|notallowed/i.test(msg)) {
+        setError("Fingerprint sign-in failed. Enter your backup passcode below.");
+      }
+    } finally {
+      setPasskeyLoading(false);
+    }
+  }, [passkeyLoading, router, nextPath, trustedDays]);
 
   const submitPasscode = React.useCallback(
     async (candidate: string) => {
@@ -74,7 +149,7 @@ function PasscodeLoginInner() {
           return;
         }
 
-        toast.success("Unlocked — stays signed in for 7 days.");
+        toast.success(`Unlocked — trusted device stays signed in for ${trustedDays} days.`);
         router.push(nextPath);
         router.refresh();
       } catch {
@@ -86,12 +161,12 @@ function PasscodeLoginInner() {
         setSubmitting(false);
       }
     },
-    [router, nextPath]
+    [router, nextPath, trustedDays]
   );
 
   const handleDigit = React.useCallback(
     (digit: string) => {
-      if (submittingRef.current || configured === false) return;
+      if (submittingRef.current || passkeyLoading || configured === false) return;
       if (passcodeRef.current.length >= length) return;
       setError(null);
       const next = passcodeRef.current + digit;
@@ -101,7 +176,7 @@ function PasscodeLoginInner() {
         void submitPasscode(next);
       }
     },
-    [configured, length, submitPasscode]
+    [configured, length, passkeyLoading, submitPasscode]
   );
 
   const handleBack = React.useCallback(() => {
@@ -134,12 +209,14 @@ function PasscodeLoginInner() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [handleDigit, handleBack, handleClear]);
 
+  const showPasskeyButton = passkeyAvailable && webAuthnSupported;
+
   return (
     <main className="flex min-h-screen items-center justify-center bg-background p-4 text-foreground">
-      <div className="w-full max-w-xs space-y-7 text-center">
+      <div className="w-full max-w-xs space-y-6 text-center">
         <div className="space-y-2">
           <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/15 ring-1 ring-primary/40">
-            {submitting ? (
+            {submitting || passkeyLoading ? (
               <Loader2 className="h-6 w-6 animate-spin text-primary" />
             ) : (
               <Lock className="h-6 w-6 text-primary" />
@@ -149,17 +226,52 @@ function PasscodeLoginInner() {
             STRIDE <span className="text-primary">AI</span>
           </Link>
           <p className="text-sm text-muted-foreground">
-            Enter your {length}-digit passcode to unlock.
+            {showPasskeyButton
+              ? "Unlock with your fingerprint or backup passcode."
+              : `Enter your ${length}-digit passcode to unlock.`}
           </p>
         </div>
 
         {sessionReason === "session_expired" && (
           <div className="rounded-xl border border-warning/40 bg-warning/10 p-3 text-xs text-amber-200">
-            Your 7-day session expired. Enter your passcode to unlock for the next 7 days.
+            Your trusted device session expired. Unlock again to stay signed in for {trustedDays}{" "}
+            days.
           </div>
         )}
 
-        {configured === false && (
+        {sessionReason === "device_revoked" && (
+          <div className="rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-red-200">
+            This device was revoked from Settings. Unlock again to authorize it.
+          </div>
+        )}
+
+        {showPasskeyButton && (
+          <div className="space-y-3">
+            <Button
+              size="lg"
+              className="w-full h-14 text-base font-bold"
+              onClick={() => void handlePasskeyLogin()}
+              disabled={passkeyLoading || submitting}
+            >
+              {passkeyLoading ? (
+                <Loader2 className="h-5 w-5 animate-spin" />
+              ) : (
+                <Fingerprint className="h-5 w-5" />
+              )}
+              Unlock with Fingerprint
+            </Button>
+
+            <div className="relative flex items-center py-0.5">
+              <div className="flex-grow border-t border-border" />
+              <span className="mx-3 text-[10px] uppercase tracking-widest text-muted-foreground">
+                or backup passcode
+              </span>
+              <div className="flex-grow border-t border-border" />
+            </div>
+          </div>
+        )}
+
+        {configured === false && !showPasskeyButton && (
           <div className="flex items-start gap-2.5 rounded-xl border border-warning/40 bg-warning/10 p-3.5 text-left text-xs text-amber-200">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
             <div>
@@ -201,7 +313,7 @@ function PasscodeLoginInner() {
           <p className="text-[11px] text-muted-foreground">
             {remaining !== null && remaining < 5
               ? `${remaining} attempt${remaining === 1 ? "" : "s"} remaining`
-              : "Personal passcode login · stays signed in 7 days"}
+              : `Trusted device stays signed in for ${trustedDays} days`}
           </p>
         )}
 
@@ -214,7 +326,7 @@ function PasscodeLoginInner() {
                   key={key}
                   type="button"
                   onClick={handleClear}
-                  disabled={submitting || passcode.length === 0}
+                  disabled={submitting || passkeyLoading || passcode.length === 0}
                   className="flex h-16 items-center justify-center rounded-2xl border border-border bg-surface text-xs font-semibold uppercase tracking-wider text-muted-foreground transition-colors hover:bg-card hover:text-white active:scale-95 disabled:opacity-40"
                 >
                   Clear
@@ -227,7 +339,7 @@ function PasscodeLoginInner() {
                   key={key}
                   type="button"
                   onClick={handleBack}
-                  disabled={submitting || passcode.length === 0}
+                  disabled={submitting || passkeyLoading || passcode.length === 0}
                   aria-label="Backspace"
                   className="flex h-16 items-center justify-center rounded-2xl border border-border bg-surface text-muted-foreground transition-colors hover:bg-card hover:text-white active:scale-95 disabled:opacity-40"
                 >
@@ -240,7 +352,7 @@ function PasscodeLoginInner() {
                 key={key}
                 type="button"
                 onClick={() => handleDigit(key)}
-                disabled={submitting || configured === false}
+                disabled={submitting || passkeyLoading || configured === false}
                 className="flex h-16 items-center justify-center rounded-2xl border border-border-strong bg-card font-display text-3xl font-bold text-white transition-all hover:border-primary/50 hover:bg-card/80 active:scale-95 disabled:opacity-40"
               >
                 {key}

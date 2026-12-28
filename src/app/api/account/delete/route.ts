@@ -2,8 +2,10 @@ import { NextResponse, type NextRequest } from "next/server";
 import { checkRateLimit } from "@/lib/security/rate-limit";
 import {
   getSessionStartDeleteCookieOptions,
+  getTrustedDeviceDeleteCookieOptions,
   isRequestHttps,
   SESSION_START_COOKIE,
+  TRUSTED_DEVICE_COOKIE,
   withPersistentSessionCookie,
 } from "@/lib/supabase/cookie-options";
 import { createSupabaseAdminClient, getAuthenticatedUser } from "@/lib/supabase/server";
@@ -165,6 +167,11 @@ export async function DELETE(request: NextRequest) {
     SESSION_START_COOKIE,
     "",
     getSessionStartDeleteCookieOptions(isHttps)
+  );
+  response.cookies.set(
+    TRUSTED_DEVICE_COOKIE,
+    "",
+    getTrustedDeviceDeleteCookieOptions(isHttps)
   );
 
   return response;

@@ -1,21 +1,15 @@
-import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
-import {
-  getSupabasePublishableKey,
-  getSupabaseUrl,
-  isSupabaseConfigured,
-} from "@/lib/env";
+import { isSupabaseConfigured } from "@/lib/env";
 import { checkRateLimit, resetRateLimit } from "@/lib/security/rate-limit";
 import {
   getServerPasscodeConfig,
   verifyServerPasscode,
 } from "@/lib/security/server-passcode";
 import {
-  getSessionStartCookieOptions,
-  isRequestHttps,
-  SESSION_START_COOKIE,
-  withPersistentSessionCookie,
-} from "@/lib/supabase/cookie-options";
+  applySessionCookies,
+  mintOwnerSessionCookies,
+} from "@/lib/security/webauthn";
+import { getTrustedDeviceDays } from "@/lib/supabase/cookie-options";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { passcodeLoginSchema } from "@/lib/validation/schemas";
 
@@ -54,6 +48,7 @@ export async function GET() {
     {
       configured,
       length: configured ? status.length : 4,
+      trustedDeviceDays: getTrustedDeviceDays(),
     },
     {
       headers: {
@@ -155,74 +150,20 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Prevent generateLink(type: "magiclink") from auto-creating a stray Auth account
-  // if STRIDE_OWNER_EMAIL is mistyped.
-  const { data: userList, error: listError } = await admin.auth.admin.listUsers({
+  // Mint a genuine Supabase Auth JWT session via shared audited helper
+  const minted = await mintOwnerSessionCookies(request, admin, ownerEmail);
+  if ("error" in minted) {
+    return NextResponse.json({ error: minted.error }, { status: minted.status });
+  }
+
+  // Look up owner user ID so we can issue a revocable 90-day Trusted Device cookie
+  const { data: userList } = await admin.auth.admin.listUsers({
     page: 1,
     perPage: 1000,
   });
-  if (!listError && userList?.users) {
-    const match = userList.users.find(
-      (u) => u.email?.toLowerCase() === ownerEmail.toLowerCase()
-    );
-    if (!match && userList.users.length < 1000) {
-      return NextResponse.json(
-        { error: "Unable to sign in. Check server authentication configuration." },
-        { status: 500 }
-      );
-    }
-  }
-
-  // Mint a genuine one-time magiclink token for the configured owner account
-  const { data: linkData, error: linkError } = await admin.auth.admin.generateLink({
-    type: "magiclink",
-    email: ownerEmail,
-  });
-
-  const tokenHash = linkData?.properties?.hashed_token;
-  if (linkError || !tokenHash) {
-    return NextResponse.json(
-      { error: "Unable to establish login session. Check server configuration." },
-      { status: 500 }
-    );
-  }
-
-  // Attach Supabase SSR auth cookies directly onto the outgoing response with 7-day persistence
-  const isHttps = isRequestHttps(request);
-  const pendingCookies: Array<{
-    name: string;
-    value: string;
-    options?: Parameters<typeof withPersistentSessionCookie>[1];
-  }> = [];
-
-  const supabase = createServerClient(
-    getSupabaseUrl(),
-    getSupabasePublishableKey(),
-    {
-      cookies: {
-        getAll() {
-          return request.cookies.getAll();
-        },
-        setAll(cookiesToSet) {
-          cookiesToSet.forEach(({ name, value, options }) => {
-            pendingCookies.push({ name, value, options });
-          });
-        },
-      },
-    }
-  );
-
-  const { error: otpError } = await supabase.auth.verifyOtp({
-    type: "magiclink",
-    token_hash: tokenHash,
-  });
-
-  if (otpError) {
-    return NextResponse.json(
-      { error: "Unable to verify login session. Please try again." },
-      { status: 500 }
-    );
-  }
+  const ownerUserId = userList?.users?.find(
+    (u) => u.email?.toLowerCase() === ownerEmail.toLowerCase()
+  )?.id;
 
   // Clear failure counters after successful authentication
   await Promise.all([
@@ -234,18 +175,14 @@ export async function POST(request: NextRequest) {
     { ok: true },
     { headers: { "Cache-Control": "no-store" } }
   );
-  for (const c of pendingCookies) {
-    response.cookies.set(
-      c.name,
-      c.value,
-      withPersistentSessionCookie(c.value, c.options, isHttps)
-    );
-  }
-  response.cookies.set(
-    SESSION_START_COOKIE,
-    String(Date.now()),
-    getSessionStartCookieOptions(isHttps)
-  );
+  await applySessionCookies({
+    request,
+    response,
+    cookies: minted.cookies,
+    admin,
+    userId: ownerUserId,
+    issueNewTrustedDevice: Boolean(ownerUserId),
+  });
 
   return response;
 }

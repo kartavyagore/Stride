@@ -8,11 +8,15 @@ import {
 import {
   getSessionStartCookieOptions,
   getSessionStartDeleteCookieOptions,
+  getTrustedDeviceDeleteCookieOptions,
+  getTrustedDeviceMaxAgeMs,
   isRequestHttps,
-  SESSION_MAX_AGE_MS,
   SESSION_START_COOKIE,
+  TRUSTED_DEVICE_COOKIE,
   withPersistentSessionCookie,
 } from "@/lib/supabase/cookie-options";
+import { verifyTrustedDevice } from "@/lib/security/trusted-device";
+import { createSupabaseAdminClient } from "@/lib/supabase/server";
 
 const PROTECTED_PREFIXES = [
   "/dashboard",
@@ -98,19 +102,66 @@ export async function updateSession(request: NextRequest) {
     (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`)
   );
   const nextTarget = `${pathname}${request.nextUrl.search}`;
+  const rawDeviceToken = request.cookies.get(TRUSTED_DEVICE_COOKIE)?.value;
+  const maxAgeMs = getTrustedDeviceMaxAgeMs();
 
-  // Enforce hard 7-day automatic logout using BOTH server-authoritative
-  // `user.last_sign_in_at` and the HttpOnly `SESSION_START_COOKIE` clock.
+  // Check revocable Trusted Device token (if present) on page navigations.
+  // If a user revoked this device from Settings, immediately terminate access!
+  let activeTrustedDevice: Awaited<ReturnType<typeof verifyTrustedDevice>> = null;
+  if (rawDeviceToken) {
+    const admin = createSupabaseAdminClient();
+    if (admin) {
+      activeTrustedDevice = await verifyTrustedDevice(admin, rawDeviceToken);
+      if (!activeTrustedDevice) {
+        if (user) {
+          await supabase.auth.signOut().catch(() => {});
+        }
+        if (isProtected || pathname === "/") {
+          const url = request.nextUrl.clone();
+          url.pathname = "/login";
+          url.search = "";
+          url.searchParams.set("reason", "device_revoked");
+          if (isProtected) url.searchParams.set("next", nextTarget);
+          const redirectRes = NextResponse.redirect(url);
+          clearSupabaseCookiesOnResponse(request, redirectRes, isHttps);
+          redirectRes.cookies.set(
+            SESSION_START_COOKIE,
+            "",
+            getSessionStartDeleteCookieOptions(isHttps)
+          );
+          redirectRes.cookies.set(
+            TRUSTED_DEVICE_COOKIE,
+            "",
+            getTrustedDeviceDeleteCookieOptions(isHttps)
+          );
+          return redirectRes;
+        }
+      }
+    }
+  }
+
+  // Enforce hard configurable trusted-device lifetime (default 90 days) using BOTH
+  // server-authoritative `user.last_sign_in_at` and the HttpOnly `SESSION_START_COOKIE` clock.
   if (user) {
     const now = Date.now();
     const rawStarted = request.cookies.get(SESSION_START_COOKIE)?.value;
     const cookieStartedMs = rawStarted ? Number(rawStarted) : NaN;
     const serverSignInMs = user.last_sign_in_at ? Date.parse(user.last_sign_in_at) : NaN;
 
-    const cookieExpired = Number.isFinite(cookieStartedMs) && now - cookieStartedMs > SESSION_MAX_AGE_MS;
-    const serverExpired = Number.isFinite(serverSignInMs) && now - serverSignInMs > SESSION_MAX_AGE_MS;
+    const cookieExpired = Number.isFinite(cookieStartedMs) && now - cookieStartedMs > maxAgeMs;
+    const serverExpired = Number.isFinite(serverSignInMs) && now - serverSignInMs > maxAgeMs;
 
     if (cookieExpired || serverExpired) {
+      // If a valid unrevoked 90-day Trusted Device cookie exists, silently refresh
+      // the Supabase JWT session with zero login prompt!
+      if (activeTrustedDevice && (isProtected || pathname === "/")) {
+        const refreshUrl = request.nextUrl.clone();
+        refreshUrl.pathname = "/api/auth/trusted-session";
+        refreshUrl.search = "";
+        refreshUrl.searchParams.set("next", pathname === "/" ? "/dashboard" : nextTarget);
+        return NextResponse.redirect(refreshUrl);
+      }
+
       await supabase.auth.signOut().catch(() => {});
       const url = request.nextUrl.clone();
       url.pathname = "/login";
@@ -134,7 +185,7 @@ export async function updateSession(request: NextRequest) {
     }
 
     // Backfill the cookie from server-authoritative last_sign_in_at so deleting the
-    // cookie can NEVER reset or extend the 7-day clock.
+    // cookie can NEVER reset or extend the session clock.
     if (!Number.isFinite(cookieStartedMs)) {
       const anchorMs = Number.isFinite(serverSignInMs) ? serverSignInMs : now;
       supabaseResponse.cookies.set(
@@ -143,6 +194,16 @@ export async function updateSession(request: NextRequest) {
         getSessionStartCookieOptions(isHttps)
       );
     }
+  }
+
+  // Silent Trusted Device renewal when Supabase session cookie dropped (e.g. Android WebView kill)
+  // but the user's revocable 90-day Trusted Device cookie is still valid and unrevoked!
+  if (!user && activeTrustedDevice && (isProtected || pathname === "/")) {
+    const refreshUrl = request.nextUrl.clone();
+    refreshUrl.pathname = "/api/auth/trusted-session";
+    refreshUrl.search = "";
+    refreshUrl.searchParams.set("next", pathname === "/" ? "/dashboard" : nextTarget);
+    return NextResponse.redirect(refreshUrl);
   }
 
   // Skip the marketing landing page: send signed-in users straight to Overview (/dashboard)
