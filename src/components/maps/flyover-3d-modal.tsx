@@ -7,10 +7,12 @@ import {
   Camera,
   Download,
   Loader2,
+  Mountain,
   Pause,
   Play,
   RotateCcw,
   Share2,
+  Sun,
   Video,
   X,
 } from "lucide-react";
@@ -23,6 +25,15 @@ import {
   sampleReplayAtDistance,
   type ReplaySample,
 } from "@/features/gps/replay";
+import {
+  TERRARIUM_DEM_SOURCE_ID,
+  TERRARIUM_DEM_SOURCE_SPEC,
+  TERRARIUM_HILLSHADE_LAYER_ID,
+  buildSunLightingConfig,
+  computeSolarPosition,
+  formatDecimalHour,
+  solarMinutesToUtcDate,
+} from "@/features/maps/solar-terrain";
 import { saveMediaFile } from "@/features/share/native-share";
 import { getMapStyleUrl } from "@/lib/env";
 import type { GpsPoint, JournalPhotoPin, UnitSystem } from "@/types/domain";
@@ -69,6 +80,7 @@ export function Flyover3DModal({
   photos = EMPTY_PHOTOS,
   unit = "km",
   accentColor = "#EA580C",
+  startedAt,
   open,
   onClose,
 }: {
@@ -78,6 +90,7 @@ export function Flyover3DModal({
   photos?: JournalPhotoPin[];
   unit?: UnitSystem;
   accentColor?: string;
+  startedAt?: string;
   open: boolean;
   onClose: () => void;
 }) {
@@ -113,6 +126,55 @@ export function Flyover3DModal({
   const [recordingVideo, setRecordingVideo] = React.useState(false);
   const [savingVideo, setSavingVideo] = React.useState(false);
   const [readyVideo, setReadyVideo] = React.useState<ReadyVideo | null>(null);
+  const [terrainEnabled, setTerrainEnabled] = React.useState(true);
+  const [terrainExaggeration, setTerrainExaggeration] = React.useState<1 | 1.6 | 2.5>(1.6);
+  const [showSunPanel, setShowSunPanel] = React.useState(false);
+  const [customSolarMin, setCustomSolarMin] = React.useState<number | null>(null);
+
+  // Route centroid + base UTC timestamp for exact NOAA solar geometry
+  const routeCentroid = React.useMemo(() => {
+    if (track.vertices.length === 0) return { lat: 18.5204, lng: 73.8567 };
+    let latSum = 0;
+    let lngSum = 0;
+    for (const v of track.vertices) {
+      latSum += v.lat;
+      lngSum += v.lng;
+    }
+    return {
+      lat: latSum / track.vertices.length,
+      lng: lngSum / track.vertices.length,
+    };
+  }, [track.vertices]);
+
+  const baseTimestampMs = React.useMemo(() => {
+    if (startedAt) {
+      const parsed = Date.parse(startedAt);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    const firstPtTs = points.find((p) => Number.isFinite(p.timestampMs))?.timestampMs;
+    return firstPtTs ?? Date.now();
+  }, [startedAt, points]);
+
+  // Exact astronomical solar position at either real workout time (synced to replay progress)
+  // or user-scrubbed local solar time slider
+  const activeSolar = React.useMemo(() => {
+    const activeDate =
+      customSolarMin !== null
+        ? solarMinutesToUtcDate(baseTimestampMs, customSolarMin, routeCentroid.lng)
+        : new Date(baseTimestampMs + (hudSample?.elapsedSec ?? 0) * 1000);
+    return computeSolarPosition(activeDate, routeCentroid.lat, routeCentroid.lng);
+  }, [baseTimestampMs, customSolarMin, hudSample?.elapsedSec, routeCentroid.lat, routeCentroid.lng]);
+
+  const lightingConfig = React.useMemo(
+    () => buildSunLightingConfig(activeSolar, terrainExaggeration),
+    [activeSolar, terrainExaggeration]
+  );
+
+  // Keep refs to initial lighting/terrain config so map load applies them immediately
+  const terrainEnabledRef = React.useRef(terrainEnabled);
+  const lightingConfigRef = React.useRef(lightingConfig);
+  terrainEnabledRef.current = terrainEnabled;
+  lightingConfigRef.current = lightingConfig;
 
   const progressRef = React.useRef(0); // continuous 0..1
   const camRef = React.useRef<{ lng: number; lat: number; bearing: number; pitch: number; zoom: number } | null>(null);
@@ -238,6 +300,38 @@ export function Flyover3DModal({
             loadFallbackTimer = null;
           }
           if (disposed || !map) return;
+
+          // Real 3D Terrarium DEM elevation + directional hillshade + NOAA solar lighting
+          try {
+            if (!map.getSource(TERRARIUM_DEM_SOURCE_ID)) {
+              map.addSource(TERRARIUM_DEM_SOURCE_ID, TERRARIUM_DEM_SOURCE_SPEC);
+            }
+            const styleLayers = map.getStyle().layers || [];
+            const firstSymbolLayerId = styleLayers.find((l) => l.type === "symbol")?.id;
+            if (!map.getLayer(TERRARIUM_HILLSHADE_LAYER_ID)) {
+              map.addLayer(
+                {
+                  id: TERRARIUM_HILLSHADE_LAYER_ID,
+                  type: "hillshade",
+                  source: TERRARIUM_DEM_SOURCE_ID,
+                  paint: {
+                    ...lightingConfigRef.current.hillshade,
+                  },
+                },
+                firstSymbolLayerId
+              );
+            }
+            if (terrainEnabledRef.current) {
+              map.setTerrain({
+                source: TERRARIUM_DEM_SOURCE_ID,
+                exaggeration: lightingConfigRef.current.terrainExaggeration,
+              });
+            }
+            map.setLight(lightingConfigRef.current.light);
+            map.setSky(lightingConfigRef.current.sky);
+          } catch {
+            // Safe ignore if terrain/sky unsupported on restricted WebGL drivers
+          }
 
           // Add subtle 3D building extrusions whenever the vector style includes a building layer
           try {
@@ -389,6 +483,59 @@ export function Flyover3DModal({
       camRef.current = null;
     };
   }, [open, hasTrack, track, photos, accentColor]);
+
+  // Live-update Terrarium 3D terrain exaggeration, sky atmosphere, light vector & hillshade shadows
+  React.useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    try {
+      if (terrainEnabled && map.getSource(TERRARIUM_DEM_SOURCE_ID)) {
+        map.setTerrain({
+          source: TERRARIUM_DEM_SOURCE_ID,
+          exaggeration: lightingConfig.terrainExaggeration,
+        });
+      } else {
+        map.setTerrain(null);
+      }
+      if (map.getLayer(TERRARIUM_HILLSHADE_LAYER_ID)) {
+        map.setLayoutProperty(
+          TERRARIUM_HILLSHADE_LAYER_ID,
+          "visibility",
+          terrainEnabled ? "visible" : "none"
+        );
+        const hs = lightingConfig.hillshade;
+        map.setPaintProperty(
+          TERRARIUM_HILLSHADE_LAYER_ID,
+          "hillshade-illumination-direction",
+          hs["hillshade-illumination-direction"]
+        );
+        map.setPaintProperty(
+          TERRARIUM_HILLSHADE_LAYER_ID,
+          "hillshade-exaggeration",
+          hs["hillshade-exaggeration"]
+        );
+        map.setPaintProperty(
+          TERRARIUM_HILLSHADE_LAYER_ID,
+          "hillshade-shadow-color",
+          hs["hillshade-shadow-color"]
+        );
+        map.setPaintProperty(
+          TERRARIUM_HILLSHADE_LAYER_ID,
+          "hillshade-highlight-color",
+          hs["hillshade-highlight-color"]
+        );
+        map.setPaintProperty(
+          TERRARIUM_HILLSHADE_LAYER_ID,
+          "hillshade-accent-color",
+          hs["hillshade-accent-color"]
+        );
+      }
+      map.setLight(lightingConfig.light);
+      map.setSky(lightingConfig.sky);
+    } catch {
+      // ignore if style is mid-teardown
+    }
+  }, [mapReady, terrainEnabled, lightingConfig]);
 
   // Buttery-smooth 60 FPS damped cinema-drone camera + interpolated glowing trail updater
   const applyProgress = React.useCallback(
@@ -743,6 +890,16 @@ export function Flyover3DModal({
         <div className="flex items-center gap-2">
           <Button
             size="sm"
+            variant={showSunPanel ? "default" : "secondary"}
+            onClick={() => setShowSunPanel((v) => !v)}
+            disabled={!mapReady}
+            aria-label="Toggle 3D terrain and sun controls"
+          >
+            <Sun className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Sun &amp; DEM</span>
+          </Button>
+          <Button
+            size="sm"
             variant={recordingVideo ? "destructive" : "secondary"}
             onClick={handleRecordVideo}
             disabled={!mapReady || savingVideo}
@@ -791,6 +948,136 @@ export function Flyover3DModal({
         </div>
       ) : (
         <div ref={containerRef} className="h-full w-full" />
+      )}
+
+      {/* Collapsible 3D Terrain DEM & NOAA Solar Lighting Panel */}
+      {showSunPanel && mapReady && !recordingVideo && (
+        <div className="absolute right-4 top-20 z-30 w-72 max-w-[calc(100vw-2rem)] space-y-3 rounded-2xl border border-white/15 bg-slate-950/90 p-3.5 text-xs text-slate-200 shadow-2xl backdrop-blur-xl">
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-1.5 font-semibold text-white">
+              <Mountain className="h-3.5 w-3.5 text-primary" />
+              3D Terrarium DEM
+            </span>
+            <button
+              type="button"
+              onClick={() => setTerrainEnabled((v) => !v)}
+              className={`rounded-lg px-2 py-0.5 text-[10px] font-bold uppercase ${
+                terrainEnabled ? "bg-accent text-slate-950" : "bg-white/10 text-slate-300"
+              }`}
+            >
+              {terrainEnabled ? "On" : "Off"}
+            </button>
+          </div>
+
+          {terrainEnabled && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-400">Elevation Scale</span>
+              <div className="flex rounded-lg border border-white/10 bg-black/50 p-0.5 text-[10px] font-bold">
+                {([1, 1.6, 2.5] as const).map((ex) => (
+                  <button
+                    key={ex}
+                    type="button"
+                    onClick={() => setTerrainExaggeration(ex)}
+                    className={`rounded px-2 py-0.5 ${
+                      terrainExaggeration === ex ? "bg-primary text-white" : "text-slate-300"
+                    }`}
+                  >
+                    {ex}×
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="h-px bg-white/10" />
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1.5 font-semibold text-white">
+                <Sun className="h-3.5 w-3.5 text-amber-400" />
+                Solar Shadow Math
+              </span>
+              <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                {lightingConfig.label}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1.5 text-center text-[10px]">
+              <div className="rounded-lg bg-white/5 p-1.5">
+                <p className="text-slate-400">Elev</p>
+                <p className="font-mono font-bold text-white">
+                  {activeSolar.elevationDeg.toFixed(1)}°
+                </p>
+              </div>
+              <div className="rounded-lg bg-white/5 p-1.5">
+                <p className="text-slate-400">Azimuth</p>
+                <p className="font-mono font-bold text-white">
+                  {activeSolar.azimuthDeg.toFixed(0)}°
+                </p>
+              </div>
+              <div className="rounded-lg bg-white/5 p-1.5">
+                <p className="text-slate-400">Solar</p>
+                <p className="font-mono font-bold text-white">
+                  {formatDecimalHour(activeSolar.localSolarHour)}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex justify-between text-[10px] text-slate-400">
+              <span>Scrub Sun Time</span>
+              <span>
+                {customSolarMin === null ? "Actual Workout Time" : formatDecimalHour(customSolarMin / 60)}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1439}
+              step={5}
+              value={customSolarMin ?? Math.round(activeSolar.localSolarHour * 60)}
+              onChange={(e) => setCustomSolarMin(Number(e.target.value))}
+              aria-label="Solar time of day"
+              className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-white/20 accent-amber-400"
+            />
+            <div className="flex flex-wrap gap-1 pt-1">
+              <button
+                type="button"
+                onClick={() => setCustomSolarMin(null)}
+                className={`rounded-md px-2 py-0.5 text-[10px] font-semibold ${
+                  customSolarMin === null ? "bg-amber-400 text-slate-950" : "bg-white/10 text-slate-300"
+                }`}
+              >
+                Workout
+              </button>
+              <button
+                type="button"
+                onClick={() => setCustomSolarMin(6 * 60 + 20)}
+                className="rounded-md bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-slate-300 hover:bg-white/20"
+              >
+                Dawn
+              </button>
+              <button
+                type="button"
+                onClick={() => setCustomSolarMin(12 * 60)}
+                className="rounded-md bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-slate-300 hover:bg-white/20"
+              >
+                Noon
+              </button>
+              <button
+                type="button"
+                onClick={() => setCustomSolarMin(17 * 60 + 45)}
+                className="rounded-md bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-slate-300 hover:bg-white/20"
+              >
+                Golden Hr
+              </button>
+            </div>
+          </div>
+
+          <p className="text-[10px] text-slate-500">
+            DEM: AWS Terrarium · Sun: NOAA solar equations (calculated from route centroid &amp; timestamp)
+          </p>
+        </div>
       )}
 
       {/* Bottom Live Telemetry HUD + Controls */}

@@ -1067,6 +1067,7 @@ export function ActivityDetailView({
           photos={journalPhotos}
           unit={unit}
           accentColor={sportColor(activity.sportType)}
+          startedAt={activity.startedAt}
           open={flyoverOpen}
           onClose={() => setFlyoverOpen(false)}
         />
