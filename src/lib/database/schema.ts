@@ -183,6 +183,10 @@ export const activities = pgTable(
     gearId: uuid("gear_id").references(() => gearItems.id, { onDelete: "set null" }),
     weatherData: jsonb("weather_data").$type<Record<string, unknown> | null>(),
     aiDebrief: jsonb("ai_debrief").$type<Record<string, unknown> | null>(),
+    gnssIntegrity: jsonb("gnss_integrity").$type<Record<string, unknown> | null>(),
+    zkProof: jsonb("zk_proof").$type<Record<string, unknown> | null>(),
+    odeSummary: jsonb("ode_summary").$type<Record<string, unknown> | null>(),
+    lyapunovScore: doublePrecision("lyapunov_score"),
     gradeAdjustedPaceSecPerKm: doublePrecision("grade_adjusted_pace_sec_per_km"),
     trimpLoad: doublePrecision("trimp_load"),
     hrZoneSeconds: jsonb("hr_zone_seconds").$type<Record<string, number> | null>(),
@@ -618,4 +622,25 @@ export const trustedDevices = pgTable(
     revokedAt: timestamp("revoked_at", { withTimezone: true }),
   },
   (t) => [index("idx_trusted_devices_user_active").on(t.userId, t.revokedAt, t.expiresAt)]
+);
+
+export const aiActionAudit = pgTable(
+  "ai_action_audit",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => profiles.id, { onDelete: "cascade" }),
+    conversationId: uuid("conversation_id"),
+    toolName: text("tool_name").notNull(),
+    targetType: text("target_type").notNull(),
+    targetId: text("target_id"),
+    summary: text("summary").notNull(),
+    previousState: jsonb("previous_state").$type<Record<string, unknown> | null>(),
+    nextState: jsonb("next_state").$type<Record<string, unknown> | null>(),
+    confirmed: boolean("confirmed").notNull().default(true),
+    revertedAt: timestamp("reverted_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("ai_action_audit_user_created_idx").on(t.userId, t.createdAt)]
 );

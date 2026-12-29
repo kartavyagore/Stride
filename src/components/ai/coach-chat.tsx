@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { useRouter } from "next/navigation";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { AlertCircle, Bot, Loader2, MessageSquarePlus, Send, Sparkles, User } from "lucide-react";
@@ -13,10 +14,10 @@ import { Input } from "@/components/ui/input";
 import type { UnitSystem } from "@/types/domain";
 
 const SUGGESTIONS = [
-  "How is my Fitness Score, readiness, and fatigue right now?",
-  "Give me a visual weekly report with my goal progress.",
-  "Compare my walking vs running distance and average pace.",
-  "Build a realistic 4-week plan based on my recent baseline.",
+  "Audit my latest activity for GPS integrity and Bonk time.",
+  "Create a weekly 25 km walking goal.",
+  "Run the Genetic Algorithm pacing solver on my latest workout.",
+  "Open Pit-Wall telemetry for my latest activity.",
 ];
 
 export function CoachChat({
@@ -28,6 +29,8 @@ export function CoachChat({
   initialActivityId?: string;
   unit?: UnitSystem;
 }) {
+  const router = useRouter();
+  const executedActionIdsRef = React.useRef<Set<string>>(new Set());
   const [input, setInput] = React.useState("");
   const [conversationId, setConversationId] = React.useState<string | null>(null);
   const [threads, setThreads] = React.useState<Array<{ id: string; title: string; updated_at: string }>>([]);
@@ -59,6 +62,26 @@ export function CoachChat({
     transport,
   });
   const isBusy = status === "submitted" || status === "streaming";
+
+  // Auto-execute fresh `dispatchUiAction` directives emitted by the Mission Control Agent
+  React.useEffect(() => {
+    for (const msg of messages) {
+      if (msg.role !== "assistant") continue;
+      for (const part of msg.parts) {
+        if (part.type !== "tool-dispatchUiAction") continue;
+        const tp = part as { toolCallId?: string; state?: string; output?: unknown };
+        if (tp.state !== "output-available") continue;
+        const key = tp.toolCallId ?? JSON.stringify(tp.output);
+        if (executedActionIdsRef.current.has(key)) continue;
+        const clientAction = (tp.output as { clientAction?: { targetPath?: string } } | undefined)
+          ?.clientAction;
+        if (clientAction?.targetPath && clientAction.targetPath.startsWith("/")) {
+          executedActionIdsRef.current.add(key);
+          router.push(clientAction.targetPath);
+        }
+      }
+    }
+  }, [messages, router]);
 
   const handleNewThread = async () => {
     try {

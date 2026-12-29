@@ -128,8 +128,8 @@ export async function POST(request: Request) {
       system: STRIDE_AI_SYSTEM_PROMPT + extraContext,
       messages: modelMessages,
       tools: buildCoachTools(user.id),
-      stopWhen: stepCountIs(5),
-      temperature: 0.4,
+      stopWhen: stepCountIs(8),
+      temperature: 0.35,
       onFinish: async ({ text, steps }) => {
         if (!validConversationId) return;
         const toolParts = (steps ?? []).flatMap((step) =>

@@ -13,6 +13,7 @@ on:
       - "capacitor.config.ts"
       - "capacitor-web/**"
       - "scripts/configure-android-manifest.mjs"
+      - "scripts/inject-native-telemetry.mjs"
       - ".github/workflows/build-android.yml"
       - "package.json"
 
@@ -99,6 +100,7 @@ jobs:
           rm -rf android
           npx cap add android
           node scripts/configure-android-manifest.mjs
+          node scripts/inject-native-telemetry.mjs
           npx cap sync android
 
       - name: Ensure required Android compileSdk is installed

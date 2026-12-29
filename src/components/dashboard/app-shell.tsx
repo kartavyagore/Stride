@@ -25,6 +25,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { MissionControlPalette } from "@/components/ai/mission-control-palette";
 import { PinLockGate } from "@/components/auth/pin-lock-gate";
 import { LiveUpdateBanner } from "@/components/dashboard/live-update-banner";
 import { hasPinLock, lockPinSession } from "@/lib/security/pin-lock";
@@ -333,6 +334,7 @@ export function AppShell({
         </div>
       </main>
       <LiveUpdateBanner />
+      <MissionControlPalette />
 
       {/* Mobile Bottom Navigation */}
       <nav

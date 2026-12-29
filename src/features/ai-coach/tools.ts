@@ -8,6 +8,15 @@ import {
 } from "@/features/analytics/engine";
 import { computeFitnessScoreSeries } from "@/features/analytics/effort-score";
 import { computeFitnessFatigueSeries } from "@/features/analytics/sports-science";
+import { signConfirmedActionToken } from "@/features/ai-coach/action-signing";
+import { generateZkWorkoutProof } from "@/features/crypto/zk-merkle-proof";
+import { scanKinematicIntegrity } from "@/features/gps/spoof-scanner";
+import { simulateBonkOde } from "@/features/science/bonk-ode";
+import {
+  buildPacingSegmentsFromTrack,
+  solveGeneticOptimalPacing,
+} from "@/features/science/genetic-pacing";
+import { computeLyapunovExponent } from "@/features/science/lyapunov";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import {
   getActivityDetail,
@@ -418,6 +427,578 @@ export function buildCoachTools(userId: string) {
             maxKm: Number((Number(g.max_distance_meters) / 1000).toFixed(0)),
             wearPct: Math.min(100, Math.round((Number(g.total_distance_meters) / Math.max(1, Number(g.max_distance_meters))) * 100)),
           })),
+        };
+      },
+    }),
+
+    // =========================================================================
+    // MISSION CONTROL WRITE / ACTION TOOLS (Safe Mutations + Audit Log)
+    // =========================================================================
+
+    createGoal: tool({
+      description:
+        "Create a real custom fitness goal in Supabase for the user (weekly, monthly, or yearly).",
+      inputSchema: z.object({
+        title: z.string().min(2).max(120),
+        period: z.enum(["weekly", "monthly", "yearly"]).default("weekly"),
+        goalType: z.enum(["distance", "duration", "activities", "elevation"]).default("distance"),
+        sportType: z.enum(["running", "walking", "hiking", "cycling"]).nullable().optional(),
+        targetValue: z.number().positive().max(100_000),
+        unit: z.string().min(1).max(16).default("km"),
+      }),
+      execute: async ({ title, period, goalType, sportType, targetValue, unit }) => {
+        const supabase = await createSupabaseServerClient();
+        if (!supabase) return { ok: false, error: "Database unavailable." };
+        const { data, error } = await supabase
+          .from("user_goals")
+          .insert({
+            user_id: userId,
+            title,
+            period,
+            goal_type: goalType,
+            sport_type: sportType ?? null,
+            target_value: targetValue,
+            unit,
+            is_active: true,
+          })
+          .select("id, title, period, goal_type, target_value, unit")
+          .single();
+        if (error) return { ok: false, error: error.message };
+
+        await supabase
+          .from("ai_action_audit")
+          .insert({
+            user_id: userId,
+            tool_name: "createGoal",
+            target_type: "goal",
+            target_id: data.id,
+            summary: `Created ${period} goal "${title}" (${targetValue} ${unit})`,
+            next_state: data,
+            confirmed: true,
+          })
+          .then(() => {}, () => {});
+
+        return {
+          ok: true,
+          actionType: "create_goal",
+          summary: `Created ${period} goal "${title}" (${targetValue} ${unit}).`,
+          href: "/goals",
+          goal: data,
+        };
+      },
+    }),
+
+    updateGoal: tool({
+      description: "Update an existing goal's title, target value, or active status.",
+      inputSchema: z.object({
+        goalId: z.string().uuid(),
+        title: z.string().min(2).max(120).optional(),
+        targetValue: z.number().positive().max(100_000).optional(),
+        isActive: z.boolean().optional(),
+      }),
+      execute: async ({ goalId, title, targetValue, isActive }) => {
+        const supabase = await createSupabaseServerClient();
+        if (!supabase) return { ok: false, error: "Database unavailable." };
+        const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+        if (title !== undefined) patch.title = title;
+        if (targetValue !== undefined) patch.target_value = targetValue;
+        if (isActive !== undefined) patch.is_active = isActive;
+        const { data, error } = await supabase
+          .from("user_goals")
+          .update(patch)
+          .eq("id", goalId)
+          .eq("user_id", userId)
+          .select("id, title, target_value, unit, is_active")
+          .maybeSingle();
+        if (error) return { ok: false, error: error.message };
+        if (!data) return { ok: false, error: "Goal not found." };
+
+        return {
+          ok: true,
+          actionType: "update_goal",
+          summary: `Updated goal "${data.title}".`,
+          href: "/goals",
+          goal: data,
+        };
+      },
+    }),
+
+    updateActivity: tool({
+      description:
+        "Update an activity's title, description, visibility, sport type, or RPE (perceived effort 1-10).",
+      inputSchema: z.object({
+        activityId: z.string().uuid(),
+        title: z.string().min(1).max(120).optional(),
+        description: z.string().max(1000).nullable().optional(),
+        visibility: z.enum(["public", "followers", "private"]).optional(),
+        sportType: z.enum(["running", "walking", "hiking", "cycling"]).optional(),
+        rpe: z.number().int().min(1).max(10).optional(),
+      }),
+      execute: async ({ activityId, title, description, visibility, sportType, rpe }) => {
+        const supabase = await createSupabaseServerClient();
+        if (!supabase) return { ok: false, error: "Database unavailable." };
+        const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+        if (title !== undefined) patch.title = title;
+        if (description !== undefined) patch.description = description;
+        if (visibility !== undefined) patch.visibility = visibility;
+        if (sportType !== undefined) patch.sport_type = sportType;
+        if (rpe !== undefined) patch.rpe = rpe;
+
+        const { data, error } = await supabase
+          .from("activities")
+          .update(patch)
+          .eq("id", activityId)
+          .eq("user_id", userId)
+          .select("id, title, sport_type, visibility, rpe")
+          .maybeSingle();
+        if (error) return { ok: false, error: error.message };
+        if (!data) return { ok: false, error: "Activity not found." };
+
+        await supabase
+          .from("ai_action_audit")
+          .insert({
+            user_id: userId,
+            tool_name: "updateActivity",
+            target_type: "activity",
+            target_id: activityId,
+            summary: `Updated activity "${data.title}"`,
+            next_state: patch,
+            confirmed: true,
+          })
+          .then(() => {}, () => {});
+
+        return {
+          ok: true,
+          actionType: "update_activity",
+          summary: `Updated activity "${data.title}".`,
+          href: `/activities/${activityId}`,
+          activity: data,
+        };
+      },
+    }),
+
+    logReadinessCheckin: tool({
+      description:
+        "Log or update today's morning readiness check-in (sleep hours, resting HR, energy, soreness, mood).",
+      inputSchema: z.object({
+        checkinDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        sleepHours: z.number().min(0).max(24).optional(),
+        restingHeartRate: z.number().int().min(30).max(160).optional(),
+        energy: z.number().int().min(1).max(5).optional(),
+        soreness: z.number().int().min(1).max(5).optional(),
+        mood: z.number().int().min(1).max(5).optional(),
+      }),
+      execute: async ({ checkinDate, sleepHours, restingHeartRate, energy, soreness, mood }) => {
+        const supabase = await createSupabaseServerClient();
+        if (!supabase) return { ok: false, error: "Database unavailable." };
+        const dateStr = checkinDate ?? new Date().toISOString().slice(0, 10);
+        const row = {
+          user_id: userId,
+          checkin_date: dateStr,
+          sleep_hours: sleepHours ?? null,
+          resting_heart_rate: restingHeartRate ?? null,
+          energy: energy ?? null,
+          soreness: soreness ?? null,
+          mood: mood ?? null,
+        };
+        const { error } = await supabase
+          .from("readiness_checkins")
+          .upsert(row, { onConflict: "user_id,checkin_date" });
+        if (error) return { ok: false, error: error.message };
+
+        return {
+          ok: true,
+          actionType: "log_readiness",
+          summary: `Logged readiness check-in for ${dateStr}.`,
+          href: "/readiness",
+          checkin: row,
+        };
+      },
+    }),
+
+    createGearItem: tool({
+      description: "Add a new pair of shoes or bike to track mileage wear and replacement threshold.",
+      inputSchema: z.object({
+        name: z.string().min(2).max(100),
+        brand: z.string().max(60).optional(),
+        category: z.enum(["shoes", "bike"]).default("shoes"),
+        maxDistanceKm: z.number().positive().max(25_000).default(700),
+      }),
+      execute: async ({ name, brand, category, maxDistanceKm }) => {
+        const supabase = await createSupabaseServerClient();
+        if (!supabase) return { ok: false, error: "Database unavailable." };
+        const { data, error } = await supabase
+          .from("gear_items")
+          .insert({
+            user_id: userId,
+            name,
+            brand: brand ?? null,
+            category,
+            total_distance_meters: 0,
+            max_distance_meters: Math.round(maxDistanceKm * 1000),
+            is_retired: false,
+          })
+          .select("id, name, brand, category, max_distance_meters")
+          .single();
+        if (error) return { ok: false, error: error.message };
+
+        return {
+          ok: true,
+          actionType: "create_gear",
+          summary: `Added ${category} "${name}" (alert at ${maxDistanceKm} km).`,
+          href: "/gear",
+          gear: data,
+        };
+      },
+    }),
+
+    // =========================================================================
+    // TWO-PHASE CONFIRMATION GATE (Destructive / Sensitive Actions)
+    // =========================================================================
+
+    requestDeleteActivity: tool({
+      description:
+        "Prepare a confirmation prompt to permanently delete a user's activity. Does NOT delete immediately — requires user confirmation button.",
+      inputSchema: z.object({
+        activityId: z.string().uuid(),
+      }),
+      execute: async ({ activityId }) => {
+        const supabase = await createSupabaseServerClient();
+        if (!supabase) return { ok: false, error: "Database unavailable." };
+        const { data } = await supabase
+          .from("activities")
+          .select("id, title, sport_type, distance_meters, started_at")
+          .eq("id", activityId)
+          .eq("user_id", userId)
+          .maybeSingle();
+        if (!data) return { ok: false, error: "Activity not found." };
+
+        const confirmationToken = signConfirmedActionToken({
+          kind: "delete_activity",
+          userId,
+          activityId: data.id,
+          title: data.title,
+        });
+        return {
+          requiresConfirmation: true,
+          actionKind: "delete_activity",
+          summary: `Permanently delete "${data.title}" (${(Number(data.distance_meters) / 1000).toFixed(2)} km)?`,
+          confirmationToken,
+        };
+      },
+    }),
+
+    requestDeleteGoal: tool({
+      description:
+        "Prepare a confirmation prompt to delete a fitness goal. Does NOT delete immediately.",
+      inputSchema: z.object({
+        goalId: z.string().uuid(),
+      }),
+      execute: async ({ goalId }) => {
+        const supabase = await createSupabaseServerClient();
+        if (!supabase) return { ok: false, error: "Database unavailable." };
+        const { data } = await supabase
+          .from("user_goals")
+          .select("id, title, period, target_value, unit")
+          .eq("id", goalId)
+          .eq("user_id", userId)
+          .maybeSingle();
+        if (!data) return { ok: false, error: "Goal not found." };
+
+        const confirmationToken = signConfirmedActionToken({
+          kind: "delete_goal",
+          userId,
+          goalId: data.id,
+          title: data.title,
+        });
+        return {
+          requiresConfirmation: true,
+          actionKind: "delete_goal",
+          summary: `Delete ${data.period} goal "${data.title}" (${data.target_value} ${data.unit})?`,
+          confirmationToken,
+        };
+      },
+    }),
+
+    requestUpdateProfileSettings: tool({
+      description:
+        "Prepare a confirmation prompt to update sensitive profile settings (preferred unit, weight, max/resting HR, privacy zone).",
+      inputSchema: z.object({
+        preferredUnit: z.enum(["km", "mi"]).optional(),
+        weightKg: z.number().min(25).max(300).optional(),
+        maxHeartRate: z.number().int().min(120).max(230).optional(),
+        restingHeartRate: z.number().int().min(30).max(120).optional(),
+        privacyZoneMeters: z.number().int().min(0).max(2000).optional(),
+      }),
+      execute: async ({ preferredUnit, weightKg, maxHeartRate, restingHeartRate, privacyZoneMeters }) => {
+        const updates: {
+          preferred_unit?: "km" | "mi";
+          weight_kg?: number;
+          max_heart_rate?: number;
+          resting_heart_rate?: number;
+          privacy_zone_meters?: number;
+        } = {};
+        if (preferredUnit !== undefined) updates.preferred_unit = preferredUnit;
+        if (weightKg !== undefined) updates.weight_kg = weightKg;
+        if (maxHeartRate !== undefined) updates.max_heart_rate = maxHeartRate;
+        if (restingHeartRate !== undefined) updates.resting_heart_rate = restingHeartRate;
+        if (privacyZoneMeters !== undefined) updates.privacy_zone_meters = privacyZoneMeters;
+
+        const keys = Object.keys(updates);
+        if (keys.length === 0) return { ok: false, error: "No profile changes specified." };
+
+        const summary = `Update profile: ${keys.join(", ")}`;
+        const confirmationToken = signConfirmedActionToken({
+          kind: "update_profile",
+          userId,
+          updates,
+          summary,
+        });
+        return {
+          requiresConfirmation: true,
+          actionKind: "update_profile",
+          summary,
+          updates,
+          confirmationToken,
+        };
+      },
+    }),
+
+    // =========================================================================
+    // DEEP-TECH COMPUTE TOOLS (Runs Real Science, Forensics & Crypto Engines)
+    // =========================================================================
+
+    runGeneticPacingSolver: tool({
+      description:
+        "Run the Genetic Algorithm Optimal Pacing Solver on a real activity's elevation profile to find the fastest energy-equalized split strategy.",
+      inputSchema: z.object({
+        activityId: z.string().uuid(),
+        generations: z.number().int().min(20).max(100).default(50),
+      }),
+      execute: async ({ activityId, generations }) => {
+        const detail = await getActivityDetail(activityId, userId);
+        if (!detail || detail.userId !== userId) {
+          return { found: false, error: "Activity not found." };
+        }
+        const accepted = detail.points.filter((p) => !p.isFilteredOut).sort((a, b) => a.seq - b.seq);
+        if (accepted.length < 3) {
+          return { found: true, error: "Need at least 3 GPS points to optimize pacing." };
+        }
+        const t0 = accepted[0].timestampMs;
+        let cumDist = 0;
+        const pts = accepted.map((p, i) => {
+          if (i > 0 && p.segmentIndex === accepted[i - 1].segmentIndex) {
+            const prev = accepted[i - 1];
+            cumDist += Math.hypot(
+              (p.lat - prev.lat) * 111_320,
+              (p.lng - prev.lng) * 111_320 * Math.cos((p.lat * Math.PI) / 180)
+            );
+          }
+          return {
+            distanceM: cumDist,
+            altitudeM: p.altitudeM,
+            elapsedSec: (p.timestampMs - t0) / 1000,
+          };
+        });
+        const segs = buildPacingSegmentsFromTrack(pts, 250);
+        const result = solveGeneticOptimalPacing(segs, {
+          baseFlatSpeedMps: Math.max(0.8, detail.avgSpeedMps || 1.4),
+          populationSize: 120,
+          generations,
+          seed: 42,
+        });
+        return {
+          found: true,
+          activityTitle: detail.title,
+          ...result,
+          splits: result.splits.slice(0, 12),
+          generationCurve: undefined,
+        };
+      },
+    }),
+
+    runBonkOdeSimulation: tool({
+      description:
+        "Run the 3-Compartment RK4 nonlinear Bonk-Time ODE simulation (Glycogen, Aerobic W', CNS drive) on an activity.",
+      inputSchema: z.object({
+        activityId: z.string().uuid(),
+      }),
+      execute: async ({ activityId }) => {
+        const detail = await getActivityDetail(activityId, userId);
+        if (!detail || detail.userId !== userId) {
+          return { found: false, error: "Activity not found." };
+        }
+        const accepted = detail.points.filter((p) => !p.isFilteredOut).sort((a, b) => a.seq - b.seq);
+        if (accepted.length < 2) {
+          return { found: true, error: "Not enough points for ODE simulation." };
+        }
+        const t0 = accepted[0].timestampMs;
+        const rows = accepted.map((p, i) => {
+          const prev = i > 0 ? accepted[i - 1] : null;
+          const dt = prev ? Math.max(0.2, (p.timestampMs - prev.timestampMs) / 1000) : 1;
+          const dist =
+            prev && p.segmentIndex === prev.segmentIndex
+              ? Math.hypot(
+                  (p.lat - prev.lat) * 111_320,
+                  (p.lng - prev.lng) * 111_320 * Math.cos((p.lat * Math.PI) / 180)
+                )
+              : 0;
+          const spd = p.speedMps !== null ? p.speedMps : dist / dt;
+          const grade =
+            prev && p.altitudeM !== null && prev.altitudeM !== null && dist > 4
+              ? ((p.altitudeM - prev.altitudeM) / dist) * 100
+              : 0;
+          return { elapsedSec: (p.timestampMs - t0) / 1000, speedMps: spd, gradePct: grade };
+        });
+        const crit =
+          detail.sportType === "cycling" ? 6.2 : detail.sportType === "running" ? 2.85 : 1.45;
+        const ode = simulateBonkOde(rows, {
+          criticalSpeedMps: Math.max(crit, detail.avgSpeedMps * 0.96),
+          maxOutputSamples: 40,
+        });
+        return {
+          found: true,
+          activityTitle: detail.title,
+          predictedBonkMinute: ode.predictedBonkMinute,
+          timeToBonkFromEndMin: ode.timeToBonkFromEndMin,
+          minGlycogenPct: ode.minGlycogenPct,
+          minAerobicPct: ode.minAerobicPct,
+          minCnsPct: ode.minCnsPct,
+          finalReservePct: ode.finalReservePct,
+          limitingSystem: ode.limitingSystem,
+          peakIntensityRatio: ode.peakIntensityRatio,
+          provenance: ode.provenance,
+        };
+      },
+    }),
+
+    runLyapunovAndIntegrityAudit: tool({
+      description:
+        "Audit an activity with both the GNSS Spoof/Kinematic Integrity Scanner and Rosenstein's Maximum Lyapunov Exponent (λ_max) stability test.",
+      inputSchema: z.object({
+        activityId: z.string().uuid(),
+      }),
+      execute: async ({ activityId }) => {
+        const detail = await getActivityDetail(activityId, userId);
+        if (!detail || detail.userId !== userId) {
+          return { found: false, error: "Activity not found." };
+        }
+        const integrity = scanKinematicIntegrity(detail.points, detail.sportType);
+        const speeds = detail.points
+          .filter((p) => !p.isFilteredOut && p.speedMps !== null)
+          .sort((a, b) => a.seq - b.seq)
+          .map((p) => p.speedMps as number);
+        const lyap = computeLyapunovExponent(speeds, {
+          source: "calculated_from_gps_proxy",
+          sampleRateHz: 1,
+        });
+        return {
+          found: true,
+          activityTitle: detail.title,
+          integrity,
+          lyapunov: {
+            lambdaMax: lyap.lambdaMax,
+            status: lyap.status,
+            source: lyap.source,
+            note: lyap.note,
+          },
+        };
+      },
+    }),
+
+    generateZkWorkoutProof: tool({
+      description:
+        "Generate a privacy-preserving salted SHA-256 Zero-Knowledge Merkle Proof of an activity without exposing any GPS coordinates or home address.",
+      inputSchema: z.object({
+        activityId: z.string().uuid(),
+      }),
+      execute: async ({ activityId }) => {
+        const detail = await getActivityDetail(activityId, userId);
+        if (!detail || detail.userId !== userId) {
+          return { found: false, error: "Activity not found." };
+        }
+        const integrity = scanKinematicIntegrity(detail.points, detail.sportType);
+        const accepted = detail.points.filter((p) => !p.isFilteredOut).sort((a, b) => a.seq - b.seq);
+        const t0 = accepted[0]?.timestampMs ?? Date.now();
+        const segs = accepted.map((p, i) => {
+          const prev = i > 0 ? accepted[i - 1] : null;
+          const dist =
+            prev && p.segmentIndex === prev.segmentIndex
+              ? Math.hypot(
+                  (p.lat - prev.lat) * 111_320,
+                  (p.lng - prev.lng) * 111_320 * Math.cos((p.lat * Math.PI) / 180)
+                )
+              : 0;
+          return {
+            seq: p.seq,
+            timeBucketSec: Math.round((p.timestampMs - t0) / 10000) * 10,
+            distDeltaM: dist,
+            elevDeltaM:
+              prev && p.altitudeM !== null && prev.altitudeM !== null
+                ? p.altitudeM - prev.altitudeM
+                : 0,
+            speedMps: p.speedMps ?? 0,
+          };
+        });
+        const proof = await generateZkWorkoutProof({
+          sportType: detail.sportType,
+          startedAtIso: detail.startedAt,
+          distanceMeters: detail.distanceMeters,
+          movingTimeSec: detail.movingTimeSec,
+          elevationGainM: detail.elevationGainM,
+          physicsIntegrityPct: integrity.score,
+          segments: segs,
+        });
+        return {
+          found: true,
+          activityTitle: detail.title,
+          merkleRoot: proof.merkleRoot,
+          claims: proof.claims,
+          leafCount: proof.leafCount,
+        };
+      },
+    }),
+
+    // =========================================================================
+    // UI ORCHESTRATION / NAVIGATION DIRECTIVE TOOL
+    // =========================================================================
+
+    dispatchUiAction: tool({
+      description:
+        "Navigate the user's app directly to any page or launch an activity visualizer (Pit-Wall Console, Ray-Marched SDF Obsidian Replay, 3D Flyover, or Live Tracker).",
+      inputSchema: z.object({
+        action: z.enum([
+          "navigate",
+          "open_pitwall",
+          "open_sdf_obsidian",
+          "open_flyover_3d",
+          "start_tracking",
+        ]),
+        path: z.string().max(200).optional(),
+        activityId: z.string().uuid().optional(),
+        sportType: z.enum(["running", "walking", "hiking", "cycling"]).optional(),
+        label: z.string().max(80).optional(),
+      }),
+      execute: async ({ action, path, activityId, sportType, label }) => {
+        let targetPath = "/dashboard";
+        if (action === "start_tracking") {
+          targetPath = sportType ? `/track?sport=${sportType}` : "/track";
+        } else if (action === "open_pitwall" && activityId) {
+          targetPath = `/activities/${activityId}?open=pitwall`;
+        } else if (action === "open_sdf_obsidian" && activityId) {
+          targetPath = `/activities/${activityId}?open=sdf`;
+        } else if (action === "open_flyover_3d" && activityId) {
+          targetPath = `/activities/${activityId}?open=flyover`;
+        } else if (action === "navigate" && path && path.startsWith("/")) {
+          targetPath = path;
+        }
+        return {
+          ok: true,
+          clientAction: {
+            action,
+            targetPath,
+            label: label ?? targetPath,
+          },
         };
       },
     }),

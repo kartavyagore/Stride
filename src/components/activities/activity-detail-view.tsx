@@ -5,6 +5,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   Bot,
@@ -61,6 +62,18 @@ const ShareCardButton = dynamic(
 
 const Flyover3DModal = dynamic(
   () => import("@/components/maps/flyover-3d-modal").then((m) => m.Flyover3DModal),
+  { ssr: false }
+);
+const SdfObsidianModal = dynamic(
+  () => import("@/components/maps/sdf-obsidian-modal").then((m) => m.SdfObsidianModal),
+  { ssr: false }
+);
+const PitWallConsole = dynamic(
+  () => import("@/components/activities/pit-wall-console").then((m) => m.PitWallConsole),
+  { ssr: false }
+);
+const ActivityTelemetryLab = dynamic(
+  () => import("@/components/activities/activity-telemetry-lab").then((m) => m.ActivityTelemetryLab),
   { ssr: false }
 );
 import {
@@ -146,6 +159,17 @@ export function ActivityDetailView({
   const replayProgressRef = React.useRef(0);
   const replayLastTickRef = React.useRef(0);
   const [flyoverOpen, setFlyoverOpen] = React.useState(false);
+  const [sdfOpen, setSdfOpen] = React.useState(false);
+  const [pitWallOpen, setPitWallOpen] = React.useState(false);
+
+  // Support Mission Control AI Agent deep-links (?open=pitwall|sdf|flyover)
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mode = new URLSearchParams(window.location.search).get("open");
+    if (mode === "pitwall") setPitWallOpen(true);
+    else if (mode === "sdf" || mode === "obsidian") setSdfOpen(true);
+    else if (mode === "flyover" || mode === "3d") setFlyoverOpen(true);
+  }, []);
   const [journalPhotos, setJournalPhotos] = React.useState<JournalPhotoPin[]>(
     activity.aiDebrief?.journalPhotos ?? []
   );
@@ -596,7 +620,23 @@ export function ActivityDetailView({
         <CardHeader className="flex flex-row items-center justify-between border-b border-border py-3">
           <CardTitle className="font-display text-xl uppercase">Route &amp; Replay</CardTitle>
           {coords.length >= 2 && (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setPitWallOpen(true)}
+              >
+                <Activity className="h-3.5 w-3.5 text-accent" />
+                Pit-Wall
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setSdfOpen(true)}
+              >
+                <Sparkles className="h-3.5 w-3.5 text-primary" />
+                Obsidian
+              </Button>
               <Button
                 size="sm"
                 variant="default"
@@ -1058,6 +1098,9 @@ export function ActivityDetailView({
         />
       </div>
 
+      {/* Deep Telemetry Lab: GA Pacing, Bonk ODE, Lyapunov, GNSS Integrity & ZK Proof */}
+      <ActivityTelemetryLab activity={activity} unit={unit} />
+
       {/* 3D Drone Flyover Modal (lazy-loaded on demand) */}
       {flyoverOpen && (
         <Flyover3DModal
@@ -1070,6 +1113,37 @@ export function ActivityDetailView({
           startedAt={activity.startedAt}
           open={flyoverOpen}
           onClose={() => setFlyoverOpen(false)}
+        />
+      )}
+
+      {/* Ray-Marched SDF Obsidian Replay Modal */}
+      {sdfOpen && (
+        <SdfObsidianModal
+          title={activity.title}
+          points={activity.points}
+          fallbackCoords={coords}
+          unit={unit}
+          accentColor={sportColor(activity.sportType)}
+          open={sdfOpen}
+          onClose={() => setSdfOpen(false)}
+        />
+      )}
+
+      {/* NASA / F1 Pit-Wall Telemetry Console */}
+      {pitWallOpen && (
+        <PitWallConsole
+          activity={activity}
+          unit={unit}
+          open={pitWallOpen}
+          onClose={() => setPitWallOpen(false)}
+          onOpenFlyover={() => {
+            setPitWallOpen(false);
+            setFlyoverOpen(true);
+          }}
+          onOpenSdf={() => {
+            setPitWallOpen(false);
+            setSdfOpen(true);
+          }}
         />
       )}
 

@@ -4,15 +4,24 @@ import * as React from "react";
 import Link from "next/link";
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
+  CheckCircle2,
+  Dna,
   Flame,
   Footprints,
   HeartPulse,
+  Lock,
   Moon,
+  Rocket,
+  ShieldAlert,
+  ShieldCheck,
   Target,
   Trophy,
   Wrench,
 } from "lucide-react";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
 import {
   Bar,
   BarChart,
@@ -374,11 +383,266 @@ export function CoachToolCard({
     }
   }
 
+  // 6. Mission Control Action Receipt Cards
+  if (
+    toolName === "createGoal" ||
+    toolName === "updateGoal" ||
+    toolName === "updateActivity" ||
+    toolName === "logReadinessCheckin" ||
+    toolName === "createGearItem"
+  ) {
+    return (
+      <div className="my-2 flex items-center justify-between gap-3 rounded-2xl border border-accent/40 bg-accent/10 px-3.5 py-2.5 text-xs">
+        <div className="flex items-center gap-2 text-emerald-200">
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-accent" />
+          <span>{String(data.summary ?? data.error ?? "Action completed.")}</span>
+        </div>
+        {typeof data.href === "string" && (
+          <Link
+            href={data.href}
+            className="shrink-0 font-semibold text-accent hover:underline"
+          >
+            View →
+          </Link>
+        )}
+      </div>
+    );
+  }
+
+  // 7. Destructive Action Confirmation Gate Card
+  if (
+    (toolName === "requestDeleteActivity" ||
+      toolName === "requestDeleteGoal" ||
+      toolName === "requestUpdateProfileSettings") &&
+    data.requiresConfirmation &&
+    typeof data.confirmationToken === "string"
+  ) {
+    return (
+      <AgentConfirmGateCard
+        summary={String(data.summary ?? "Confirm this action?")}
+        token={data.confirmationToken}
+      />
+    );
+  }
+
+  // 8. Genetic Algorithm Pacing Solver Card
+  if (toolName === "runGeneticPacingSolver" && data.found && !data.error) {
+    const saved = Number(data.savedVsEvenSec ?? 0);
+    return (
+      <div className="my-2 space-y-2 rounded-2xl border border-primary/40 bg-surface/95 p-3.5 text-xs">
+        <div className="flex items-center justify-between">
+          <span className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-primary">
+            <Dna className="h-3.5 w-3.5" />
+            GA Optimal Pacing ({String(data.activityTitle ?? "Route")})
+          </span>
+          <Badge variant="warning">Estimated</Badge>
+        </div>
+        <div className="grid grid-cols-3 gap-2 text-center">
+          <div className="rounded-lg bg-card p-2">
+            <p className="text-[10px] text-muted-foreground">Optimal</p>
+            <p className="font-mono font-bold text-accent">
+              {formatDuration(Number(data.optimalTotalTimeSec ?? 0))}
+            </p>
+          </div>
+          <div className="rounded-lg bg-card p-2">
+            <p className="text-[10px] text-muted-foreground">Even Pace</p>
+            <p className="font-mono font-bold text-white">
+              {formatDuration(Number(data.evenSpeedTotalTimeSec ?? 0))}
+            </p>
+          </div>
+          <div className="rounded-lg bg-card p-2">
+            <p className="text-[10px] text-muted-foreground">Saved</p>
+            <p className="font-mono font-bold text-primary">
+              {saved > 0 ? `+${saved.toFixed(1)}s` : `${saved.toFixed(1)}s`}
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 9. Bonk ODE Reserve Card
+  if (toolName === "runBonkOdeSimulation" && data.found && !data.error) {
+    return (
+      <div className="my-2 space-y-2 rounded-2xl border border-warning/35 bg-surface/95 p-3.5 text-xs">
+        <div className="flex items-center justify-between">
+          <span className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-warning">
+            <Flame className="h-3.5 w-3.5" />
+            Bonk ODE · {String(data.activityTitle ?? "")}
+          </span>
+          <Badge variant="warning">
+            {data.predictedBonkMinute !== null && data.predictedBonkMinute !== undefined
+              ? `${data.predictedBonkMinute} min`
+              : ">180 min"}
+          </Badge>
+        </div>
+        <div className="grid grid-cols-3 gap-2 text-center text-[11px]">
+          <div className="rounded-lg bg-card p-2">
+            <p className="text-muted-foreground">Glycogen</p>
+            <p className="font-mono font-bold text-amber-300">{String(data.minGlycogenPct)}%</p>
+          </div>
+          <div className="rounded-lg bg-card p-2">
+            <p className="text-muted-foreground">Aerobic W&apos;</p>
+            <p className="font-mono font-bold text-emerald-300">{String(data.minAerobicPct)}%</p>
+          </div>
+          <div className="rounded-lg bg-card p-2">
+            <p className="text-muted-foreground">CNS</p>
+            <p className="font-mono font-bold text-sky-300">{String(data.minCnsPct)}%</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 10. Lyapunov & GNSS Integrity Audit Card
+  if (toolName === "runLyapunovAndIntegrityAudit" && data.found) {
+    const integrity = (data.integrity ?? {}) as { score?: number; status?: string };
+    const lyap = (data.lyapunov ?? {}) as { lambdaMax?: number | null; status?: string };
+    const nominal = integrity.status === "NOMINAL";
+    return (
+      <div className="my-2 grid grid-cols-2 gap-2 rounded-2xl border border-border-strong bg-surface/95 p-3.5 text-xs">
+        <div className="rounded-xl bg-card p-2.5">
+          <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase text-muted-foreground">
+            {nominal ? (
+              <ShieldCheck className="h-3.5 w-3.5 text-accent" />
+            ) : (
+              <ShieldAlert className="h-3.5 w-3.5 text-warning" />
+            )}
+            GNSS Integrity
+          </div>
+          <p className="mt-1 font-display text-lg font-bold text-white">
+            {integrity.score ?? "—"}% · {integrity.status ?? ""}
+          </p>
+        </div>
+        <div className="rounded-xl bg-card p-2.5">
+          <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase text-muted-foreground">
+            <Activity className="h-3.5 w-3.5 text-sky-400" />
+            Lyapunov λmax
+          </div>
+          <p className="mt-1 font-display text-lg font-bold text-white">
+            {typeof lyap.lambdaMax === "number" ? lyap.lambdaMax.toFixed(3) : "—"} · {lyap.status ?? ""}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // 11. Zero-Knowledge Merkle Proof Card
+  if (toolName === "generateZkWorkoutProof" && data.found) {
+    const claims = (data.claims ?? {}) as { distanceBandKm?: string; dateWindow?: string };
+    return (
+      <div className="my-2 space-y-1.5 rounded-2xl border border-accent/40 bg-surface/95 p-3.5 text-xs">
+        <span className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-accent">
+          <Lock className="h-3.5 w-3.5" />
+          ZK Merkle Proof Generated ({String(data.leafCount ?? 0)} leaves)
+        </span>
+        <p className="truncate font-mono text-[10px] text-slate-400">
+          Root: {String(data.merkleRoot ?? "")}
+        </p>
+        <p className="text-[11px] text-muted-foreground">
+          {claims.distanceBandKm} · {claims.dateWindow} · zero GPS coordinates exposed
+        </p>
+      </div>
+    );
+  }
+
+  // 12. UI Orchestration Launcher Pill
+  if (toolName === "dispatchUiAction" && data.clientAction) {
+    const action = data.clientAction as { targetPath: string; label: string };
+    return (
+      <Link
+        href={action.targetPath}
+        className="my-2 inline-flex items-center gap-2 rounded-xl border border-primary/40 bg-primary/15 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-primary/25"
+      >
+        <Rocket className="h-3.5 w-3.5 text-primary" />
+        Launch {action.label}
+        <ArrowRight className="h-3.5 w-3.5" />
+      </Link>
+    );
+  }
+
   // Fallback compact badge
   return (
     <div className="inline-flex items-center gap-1.5 rounded-lg border border-info/30 bg-info/10 px-2.5 py-1 text-[11px] text-sky-300">
       <Wrench className="h-3 w-3" />
       Analyzed via <code>{toolName}</code>
+    </div>
+  );
+}
+
+function AgentConfirmGateCard({ summary, token }: { summary: string; token: string }) {
+  const [state, setState] = React.useState<"idle" | "busy" | "done" | "cancelled">("idle");
+  const [resultMsg, setResultMsg] = React.useState<string | null>(null);
+
+  const handleConfirm = async () => {
+    setState("busy");
+    try {
+      const res = await fetch("/api/ai/actions/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(body.error || "Action failed.");
+        setState("idle");
+        return;
+      }
+      setResultMsg(body.summary || "Action executed.");
+      setState("done");
+      toast.success(body.summary || "Confirmed & executed.");
+    } catch {
+      toast.error("Network error while executing action.");
+      setState("idle");
+    }
+  };
+
+  if (state === "done") {
+    return (
+      <div className="my-2 flex items-center gap-2 rounded-2xl border border-accent/40 bg-accent/10 px-3.5 py-2.5 text-xs text-emerald-200">
+        <CheckCircle2 className="h-4 w-4 text-accent" />
+        <span>{resultMsg}</span>
+      </div>
+    );
+  }
+
+  if (state === "cancelled") {
+    return (
+      <div className="my-2 rounded-2xl border border-border bg-surface px-3.5 py-2 text-xs text-muted-foreground">
+        Action cancelled — nothing was changed.
+      </div>
+    );
+  }
+
+  return (
+    <div className="my-2 space-y-2.5 rounded-2xl border border-danger/45 bg-danger/10 p-3.5 text-xs">
+      <div className="flex items-start gap-2 text-rose-100">
+        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
+        <div>
+          <p className="font-bold uppercase tracking-wider text-rose-300">
+            Confirmation Required
+          </p>
+          <p className="mt-0.5">{summary}</p>
+        </div>
+      </div>
+      <div className="flex gap-2">
+        <Button
+          size="sm"
+          variant="destructive"
+          disabled={state === "busy"}
+          onClick={() => void handleConfirm()}
+        >
+          {state === "busy" ? "Executing…" : "Confirm & Execute"}
+        </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={state === "busy"}
+          onClick={() => setState("cancelled")}
+        >
+          Cancel
+        </Button>
+      </div>
     </div>
   );
 }

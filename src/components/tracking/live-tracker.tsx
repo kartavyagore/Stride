@@ -50,6 +50,7 @@ import {
   registerBackgroundSyncTag,
   syncSessionBatch,
 } from "@/features/gps/sync";
+import { TelemetryShieldPill } from "@/components/tracking/telemetry-shield-pill";
 import {
   isNativeBackgroundGpsAvailable,
   openNativeLocationSettings,
@@ -1187,6 +1188,8 @@ export function LiveTracker({
               Native BG GPS
             </Badge>
           )}
+
+          <TelemetryShieldPill active={isActive} />
 
           {isActive && (
             <Badge variant={store.unsyncedCount > 0 ? "warning" : "accent"} className="px-2.5 py-1">
