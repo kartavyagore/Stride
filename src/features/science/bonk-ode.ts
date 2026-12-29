@@ -48,6 +48,7 @@ interface State {
 const BONK_THRESHOLD = 15;
 
 function clamp100(v: number): number {
+  if (!Number.isFinite(v)) return 0;
   return Math.max(0, Math.min(100, v));
 }
 
@@ -121,15 +122,22 @@ export function simulateBonkOde(
     maxOutputSamples?: number;
   }
 ): BonkOdeSummary {
-  const critSpeed = Math.max(0.5, options.criticalSpeedMps);
-  const maxOut = Math.max(20, options.maxOutputSamples ?? 160);
+  const critSpeed = Math.max(
+    0.5,
+    Number.isFinite(options.criticalSpeedMps) ? options.criticalSpeedMps : 2.5
+  );
+  const maxOut = Math.max(
+    20,
+    Number.isFinite(options.maxOutputSamples) ? Math.floor(options.maxOutputSamples!) : 160
+  );
   let state: State = {
-    G: clamp100(options.initialGlycogenPct ?? 100),
-    A: clamp100(options.initialAerobicPct ?? 100),
-    C: clamp100(options.initialCnsPct ?? 100),
+    G: clamp100(Number.isFinite(options.initialGlycogenPct) ? options.initialGlycogenPct! : 100),
+    A: clamp100(Number.isFinite(options.initialAerobicPct) ? options.initialAerobicPct! : 100),
+    C: clamp100(Number.isFinite(options.initialCnsPct) ? options.initialCnsPct! : 100),
   };
 
-  if (timeline.length === 0) {
+  const validTimeline = timeline.filter((p) => Number.isFinite(p.elapsedSec));
+  if (validTimeline.length === 0) {
     return {
       provenance: "estimated_ode_model",
       predictedBonkMinute: null,
@@ -137,14 +145,14 @@ export function simulateBonkOde(
       minGlycogenPct: state.G,
       minAerobicPct: state.A,
       minCnsPct: state.C,
-      finalReservePct: 100,
+      finalReservePct: Number(Math.min(state.G, state.A, state.C).toFixed(1)),
       limitingSystem: "none",
       peakIntensityRatio: 0,
       samples: [],
     };
   }
 
-  const sorted = [...timeline].sort((a, b) => a.elapsedSec - b.elapsedSec);
+  const sorted = [...validTimeline].sort((a, b) => a.elapsedSec - b.elapsedSec);
   const totalSec = Math.max(1, sorted[sorted.length - 1].elapsedSec - sorted[0].elapsedSec);
   const sampleStride = Math.max(1, Math.floor(totalSec / maxOut));
 
@@ -179,15 +187,17 @@ export function simulateBonkOde(
     const prev = i > 0 ? sorted[i - 1] : null;
     const dtTotal = prev ? Math.max(0, curr.elapsedSec - prev.elapsedSec) : 0;
     const speed = Math.max(0, Number.isFinite(curr.speedMps) ? curr.speedMps : 0);
-    const grade = Math.max(-25, Math.min(25, curr.gradePct ?? 0));
+    const rawGrade = Number.isFinite(curr.gradePct) ? (curr.gradePct as number) : 0;
+    const grade = Math.max(-25, Math.min(25, rawGrade));
     const intensity = speed / critSpeed;
     if (intensity > peakI) peakI = intensity;
 
     if (dtTotal > 0) {
       meanSpeedSum += speed * dtTotal;
       meanSpeedWeight += dtTotal;
-      // Sub-step RK4 at <= 2s for crisp numerical stability even across sparse points
-      const steps = Math.max(1, Math.min(120, Math.ceil(dtTotal / 2)));
+      // Sub-step RK4 at <= 2s (up to 2000 sub-steps) for crisp numerical stability
+      // even across sparse/synthetic multi-minute constant-pace inputs.
+      const steps = Math.max(1, Math.min(2000, Math.ceil(dtTotal / 2)));
       const dt = dtTotal / steps;
       for (let st = 0; st < steps; st++) {
         state = rk4Step(state, dt, intensity, grade);
@@ -215,9 +225,13 @@ export function simulateBonkOde(
   // Forward projection at athlete's average intensity to predict remaining minutes until bonk
   let timeToBonkFromEndMin: number | null = null;
   if (predictedBonkMin === null) {
-    const avgSpeed = meanSpeedWeight > 0 ? meanSpeedSum / meanSpeedWeight : sorted[0].speedMps;
+    const fallbackSpeed = Number.isFinite(sorted[0].speedMps) ? Math.max(0, sorted[0].speedMps) : 0;
+    const avgSpeed = meanSpeedWeight > 0 ? meanSpeedSum / meanSpeedWeight : fallbackSpeed;
     const projIntensity = Math.max(0.2, avgSpeed / critSpeed);
-    const horizonSec = Math.min(240, Math.max(15, options.forecastHorizonMin ?? 180)) * 60;
+    const rawHorizon = Number.isFinite(options.forecastHorizonMin)
+      ? (options.forecastHorizonMin as number)
+      : 180;
+    const horizonSec = Math.min(240, Math.max(15, rawHorizon)) * 60;
     let simState = { ...state };
     const startSec = sorted[sorted.length - 1].elapsedSec;
     for (let t = 5; t <= horizonSec; t += 5) {

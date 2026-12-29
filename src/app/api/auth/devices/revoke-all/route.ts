@@ -1,5 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { checkRateLimit } from "@/lib/security/rate-limit";
 import { revokeAllTrustedDevices } from "@/lib/security/trusted-device";
+import { isSameOriginRequest } from "@/lib/security/webauthn";
 import {
   getSessionStartDeleteCookieOptions,
   getTrustedDeviceDeleteCookieOptions,
@@ -18,9 +20,18 @@ import {
  * (e.g., if a phone is lost or stolen) and performs a global sign-out.
  */
 export async function POST(request: NextRequest) {
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json({ error: "Cross-origin request blocked." }, { status: 403 });
+  }
+
   const { user, supabase } = await getAuthenticatedUser();
   if (!user || !supabase) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+  }
+
+  const limit = await checkRateLimit(`devices_revoke_all:${user.id}`, 5, 15 * 60);
+  if (!limit.allowed) {
+    return NextResponse.json({ error: "Too many requests. Please wait." }, { status: 429 });
   }
 
   const admin = createSupabaseAdminClient();

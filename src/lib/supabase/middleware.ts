@@ -15,7 +15,7 @@ import {
   TRUSTED_DEVICE_COOKIE,
   withPersistentSessionCookie,
 } from "@/lib/supabase/cookie-options";
-import { verifyTrustedDevice } from "@/lib/security/trusted-device";
+import { verifyTrustedDeviceWithStatus } from "@/lib/security/trusted-device";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 
 const PROTECTED_PREFIXES = [
@@ -106,13 +106,15 @@ export async function updateSession(request: NextRequest) {
   const maxAgeMs = getTrustedDeviceMaxAgeMs();
 
   // Check revocable Trusted Device token (if present) on page navigations.
-  // If a user revoked this device from Settings, immediately terminate access!
-  let activeTrustedDevice: Awaited<ReturnType<typeof verifyTrustedDevice>> = null;
+  // Only terminate & clear cookie when confirmed revoked/expired (never on transient DB errors).
+  let activeTrustedDevice: { id: string; user_id: string } | null = null;
   if (rawDeviceToken) {
     const admin = createSupabaseAdminClient();
     if (admin) {
-      activeTrustedDevice = await verifyTrustedDevice(admin, rawDeviceToken);
-      if (!activeTrustedDevice) {
+      const check = await verifyTrustedDeviceWithStatus(admin, rawDeviceToken);
+      if (check.status === "active") {
+        activeTrustedDevice = check.device;
+      } else if (check.status === "revoked") {
         if (user) {
           await supabase.auth.signOut().catch(() => {});
         }

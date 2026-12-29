@@ -38,7 +38,7 @@
     background-image:
       radial-gradient(ellipse 80% 45% at 50% -15%, rgba(234, 88, 12, 0.09), transparent 60%),
       radial-gradient(ellipse 60% 35% at 100% 0%, rgba(16, 185, 129, 0.05), transparent 55%);
-    background-attachment: fixed;
+    background-attachment: scroll;
     color: #F8FAFC;
     font-family: var(--font-sans);
     overflow-x: hidden;

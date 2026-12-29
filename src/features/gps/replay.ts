@@ -162,7 +162,15 @@ export function buildSmoothReplayTrack(
   fallbackCoords: Array<[number, number]>,
   options: { smoothingIterations?: number; bearingLookAheadMeters?: number } = {}
 ): SmoothReplayTrack {
-  const accepted = points.filter((p) => !p.isFilteredOut).sort((a, b) => a.seq - b.seq);
+  const accepted = points
+    .filter(
+      (p) =>
+        !p.isFilteredOut &&
+        Number.isFinite(p.lng) &&
+        Number.isFinite(p.lat) &&
+        Number.isFinite(p.timestampMs)
+    )
+    .sort((a, b) => a.seq - b.seq);
   const raw: RawNode[] =
     accepted.length >= 2
       ? accepted.map((p) => ({
@@ -174,15 +182,17 @@ export function buildSmoothReplayTrack(
           spd: p.speedMps,
           hr: p.heartRate,
         }))
-      : fallbackCoords.map(([lng, lat], i) => ({
-          lng,
-          lat,
-          ts: i * 1000,
-          seg: 0,
-          alt: null,
-          spd: null,
-          hr: null,
-        }));
+      : fallbackCoords
+          .filter(([lng, lat]) => Number.isFinite(lng) && Number.isFinite(lat))
+          .map(([lng, lat], i) => ({
+            lng,
+            lat,
+            ts: i * 1000,
+            seg: 0,
+            alt: null,
+            spd: null,
+            hr: null,
+          }));
 
   if (raw.length < 2) {
     return { vertices: [], totalDistanceM: 0, totalDurationSec: 0, coords: [] };
@@ -233,13 +243,13 @@ export function buildSmoothReplayTrack(
       }
       cumDist += segDist;
 
-      const dtSec =
-        prev && !isGapBreak ? Math.max(0.1, (curr.ts - startTs) / 1000 - prev.elapsedSec) : 0;
+      const elapsedRaw = Math.max(0, (curr.ts - startTs) / 1000);
+      const rawDt = prev && !isGapBreak ? elapsedRaw - prev.elapsedSec : 0;
       const speedMps =
         curr.spd !== null && Number.isFinite(curr.spd) && curr.spd >= 0
           ? curr.spd
-          : !isGapBreak && dtSec > 0
-            ? segDist / dtSec
+          : !isGapBreak && rawDt >= 0.1
+            ? segDist / rawDt
             : prev?.speedMps ?? 0;
       const paceSecPerKm = speedMps > 0.25 ? 1000 / speedMps : null;
 
@@ -247,7 +257,7 @@ export function buildSmoothReplayTrack(
         lng: curr.lng,
         lat: curr.lat,
         cumDistM: cumDist,
-        elapsedSec: Math.max(0, (curr.ts - startTs) / 1000),
+        elapsedSec: prev ? Math.max(prev.elapsedSec, elapsedRaw) : elapsedRaw,
         speedMps,
         paceSecPerKm,
         altitudeM: curr.alt,

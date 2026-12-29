@@ -34,13 +34,26 @@ export type ConfirmedActionPayload =
       exp: number;
     };
 
+let devEphemeralSecret: string | null = null;
+
 function getSigningSecret(): string {
-  return (
+  const configured =
     process.env.SUPABASE_SECRET_KEY ||
     process.env.CRON_SECRET ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    "stride-ai-dev-ephemeral-action-key"
-  );
+    process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (configured && configured.trim().length > 0) {
+    return configured.trim();
+  }
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "AI action signing secret is not configured (set SUPABASE_SECRET_KEY or CRON_SECRET)."
+    );
+  }
+  // Per-process CSPRNG fallback for local development/tests only (never a static hardcoded string)
+  if (!devEphemeralSecret) {
+    devEphemeralSecret = crypto.randomBytes(32).toString("hex");
+  }
+  return devEphemeralSecret;
 }
 
 function base64UrlEncode(buf: Buffer | string): string {
@@ -77,13 +90,14 @@ export function verifyConfirmedActionToken(
   token: string,
   expectedUserId: string
 ): { valid: true; payload: ConfirmedActionPayload } | { valid: false; reason: string } {
-  if (!token || typeof token !== "string" || !token.includes(".")) {
+  if (!token || typeof token !== "string") {
     return { valid: false, reason: "Malformed confirmation token." };
   }
-  const [body, sig] = token.split(".");
-  if (!body || !sig) {
+  const parts = token.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
     return { valid: false, reason: "Malformed confirmation token." };
   }
+  const [body, sig] = parts;
 
   const expectedSig = base64UrlEncode(
     crypto.createHmac("sha256", getSigningSecret()).update(body).digest()
@@ -101,11 +115,21 @@ export function verifyConfirmedActionToken(
     return { valid: false, reason: "Could not decode confirmation token." };
   }
 
-  if (!parsed || typeof parsed.exp !== "number" || parsed.exp < Math.floor(Date.now() / 1000)) {
+  if (!parsed || typeof parsed !== "object" || typeof parsed.exp !== "number") {
+    return { valid: false, reason: "Malformed confirmation token payload." };
+  }
+  if (parsed.exp < Math.floor(Date.now() / 1000)) {
     return { valid: false, reason: "Confirmation token expired. Please re-issue the command." };
   }
   if (parsed.userId !== expectedUserId) {
     return { valid: false, reason: "Confirmation token user mismatch." };
+  }
+  if (
+    parsed.kind !== "delete_activity" &&
+    parsed.kind !== "delete_goal" &&
+    parsed.kind !== "update_profile"
+  ) {
+    return { valid: false, reason: "Unsupported confirmation action kind." };
   }
 
   return { valid: true, payload: parsed };

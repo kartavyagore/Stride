@@ -30,7 +30,13 @@ import { scanKinematicIntegrity } from "@/features/gps/spoof-scanner";
 import { computeSolarPosition } from "@/features/maps/solar-terrain";
 import { simulateBonkOde } from "@/features/science/bonk-ode";
 import type { ActivityDetail, UnitSystem } from "@/types/domain";
-import { formatDistance, formatDuration, formatPace, formatSpeed } from "@/utils/format";
+import {
+  formatDistance,
+  formatDuration,
+  formatElevation,
+  formatPace,
+  formatSpeed,
+} from "@/utils/format";
 
 function msTimestamp(sec: number): string {
   const whole = Math.max(0, sec);
@@ -132,9 +138,10 @@ export function PitWallConsole({
         : activity.sportType === "running"
           ? 2.85
           : 1.45;
+    const avgSpd = Number.isFinite(activity.avgSpeedMps) ? activity.avgSpeedMps : 0;
     return simulateBonkOde(
       timeline.map((t) => ({ elapsedSec: t.elapsedSec, speedMps: t.speedMps, gradePct: t.gradePct })),
-      { criticalSpeedMps: Math.max(crit, activity.avgSpeedMps * 0.96), maxOutputSamples: 140 }
+      { criticalSpeedMps: Math.max(crit, avgSpd * 0.96), maxOutputSamples: 140 }
     );
   }, [timeline, activity.sportType, activity.avgSpeedMps]);
 
@@ -149,10 +156,12 @@ export function PitWallConsole({
       { t: 0, tag: "ACQ_LOCK", msg: `Session started · ${activity.sportType.toUpperCase()} · ${accepted.length} samples`, level: "ok" },
     ];
     for (const sp of activity.splits) {
+      const splitTag = unit === "mi" ? `S-${sp.splitNumber}` : `KM-${sp.splitNumber}`;
+      const elevStr = `${sp.elevationDeltaM >= 0 ? "+" : ""}${formatElevation(sp.elevationDeltaM, unit)}`;
       logs.push({
         t: sp.elapsedTimeSec,
         tag: `SPLIT_${sp.splitNumber}`,
-        msg: `KM-${sp.splitNumber} locked · ${formatPace(sp.avgPaceSecPerKm, unit)} · Δelev ${sp.elevationDeltaM >= 0 ? "+" : ""}${Math.round(sp.elevationDeltaM)}m`,
+        msg: `${splitTag} locked · ${formatPace(sp.avgPaceSecPerKm, unit)}/${unit} · Δelev ${elevStr}`,
         level: "info",
       });
     }
@@ -176,40 +185,61 @@ export function PitWallConsole({
     if (!open || !playing || timeline.length < 2) return;
     const stepMs = Math.max(25, Math.round(250 / speedMult));
     const timer = window.setInterval(() => {
-      setCursorIdx((prev) => {
-        if (prev + 1 >= timeline.length) {
-          setPlaying(false);
-          return timeline.length - 1;
-        }
-        return prev + 1;
-      });
+      setCursorIdx((prev) => (prev + 1 >= timeline.length ? timeline.length - 1 : prev + 1));
     }, stepMs);
     return () => window.clearInterval(timer);
   }, [open, playing, speedMult, timeline.length]);
 
   React.useEffect(() => {
+    if (open && playing && timeline.length >= 2 && cursorIdx >= timeline.length - 1) {
+      setPlaying(false);
+    }
+  }, [open, playing, cursorIdx, timeline.length]);
+
+  React.useEffect(() => {
     if (open) {
       setCursorIdx(0);
-      setPlaying(true);
+      setPlaying(timeline.length >= 2);
     }
-  }, [open, activity.id]);
+  }, [open, activity.id, timeline.length]);
+
+  React.useEffect(() => {
+    if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open, onClose]);
 
   if (!open) return null;
 
-  const curr = timeline[Math.min(cursorIdx, Math.max(0, timeline.length - 1))];
+  const curr = timeline.length > 0 ? timeline[Math.min(cursorIdx, timeline.length - 1)] : null;
   const currElapsed = curr?.elapsedSec ?? 0;
-  const solar = curr
-    ? computeSolarPosition(
-        Date.parse(activity.startedAt) + currElapsed * 1000,
-        curr.lat,
-        curr.lng
-      )
-    : null;
+  const startedMs = Date.parse(activity.startedAt);
+  const solar =
+    curr && Number.isFinite(startedMs)
+      ? computeSolarPosition(startedMs + currElapsed * 1000, curr.lat, curr.lng)
+      : null;
 
   // Match nearest Bonk ODE reserve snapshot
+  const odeSamples = Array.isArray(bonkSummary?.samples) ? bonkSummary.samples : [];
   const odeNow =
-    bonkSummary.samples.find((s) => s.elapsedSec >= currElapsed) ??
-    bonkSummary.samples[bonkSummary.samples.length - 1];
+    odeSamples.find((s) => s.elapsedSec >= currElapsed) ??
+    (odeSamples.length > 0 ? odeSamples[odeSamples.length - 1] : null);
+
+  // Clamp Kamm's Circle indicator dot inside the r=96 ring (max visual radius 86)
+  const rawGx = (curr?.latG ?? 0) * 72;
+  const rawGy = -(curr?.longG ?? 0) * 72;
+  const gMag = Math.hypot(rawGx, rawGy);
+  const gScale = gMag > 86 ? 86 / gMag : 1;
+  const gDotX = rawGx * gScale;
+  const gDotY = rawGy * gScale;
 
   const chartSlice = timeline.slice(Math.max(0, cursorIdx - 60), cursorIdx + 1);
   const visibleLogs = missionLogs.filter((l) => l.t <= currElapsed + 0.5).slice(-6).reverse();
@@ -276,7 +306,9 @@ export function PitWallConsole({
             <p className="text-xl font-bold text-sky-300">
               {curr ? `${curr.gradePct >= 0 ? "+" : ""}${curr.gradePct}%` : "0%"}
             </p>
-            <p className="text-[10px] text-slate-400">{curr ? `${curr.altM} m` : "—"}</p>
+            <p className="text-[10px] text-slate-400">
+              {curr ? formatElevation(curr.altM, unit) : "—"}
+            </p>
           </div>
           <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
             <p className="text-[9px] uppercase tracking-widest text-slate-500">GNSS INTEGRITY</p>
@@ -350,12 +382,7 @@ export function PitWallConsole({
             <circle cx={0} cy={0} r={32} fill="none" stroke="#1e293b" strokeDasharray="3 3" />
             <line x1={-96} y1={0} x2={96} y2={0} stroke="#1e293b" />
             <line x1={0} y1={-96} x2={0} y2={96} stroke="#1e293b" />
-            <circle
-              cx={(curr?.latG ?? 0) * 85}
-              cy={-(curr?.longG ?? 0) * 85}
-              r={8}
-              fill="#F97316"
-            />
+            <circle cx={gDotX} cy={gDotY} r={8} fill="#F97316" />
           </svg>
           <p className="text-[10px] text-slate-400">
             LAT {curr?.latG.toFixed(2) ?? "0.00"}G · LONG {curr?.longG.toFixed(2) ?? "0.00"}G
@@ -433,47 +460,54 @@ export function PitWallConsole({
       </div>
 
       {/* Bottom Playback Scrubber */}
-      <div className="sticky bottom-0 z-20 border-t border-slate-800 bg-[#050b16]/95 px-4 py-3 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl items-center gap-3">
-          <Button
-            size="icon"
-            onClick={() => {
-              if (cursorIdx >= timeline.length - 1) {
+      <div className="sticky bottom-0 z-20 border-t border-slate-800 bg-[#050b16]/95 px-3 py-3 backdrop-blur-md sm:px-4">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-2 sm:flex-nowrap sm:gap-3">
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="icon"
+              disabled={timeline.length < 2}
+              onClick={() => {
+                if (cursorIdx >= timeline.length - 1) {
+                  setCursorIdx(0);
+                  setPlaying(true);
+                } else {
+                  setPlaying((v) => !v);
+                }
+              }}
+              aria-label={playing ? "Pause playback" : "Play playback"}
+            >
+              {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+            </Button>
+            <Button
+              size="icon"
+              variant="secondary"
+              disabled={timeline.length === 0}
+              onClick={() => {
                 setCursorIdx(0);
-                setPlaying(true);
-              } else {
-                setPlaying((v) => !v);
-              }
-            }}
-          >
-            {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-          </Button>
-          <Button
-            size="icon"
-            variant="secondary"
-            onClick={() => {
-              setCursorIdx(0);
-              setPlaying(true);
-            }}
-          >
-            <RotateCcw className="h-4 w-4" />
-          </Button>
+                setPlaying(timeline.length >= 2);
+              }}
+              aria-label="Restart playback"
+            >
+              <RotateCcw className="h-4 w-4" />
+            </Button>
+          </div>
           <input
             type="range"
             min={0}
-            max={Math.max(1, timeline.length - 1)}
-            value={cursorIdx}
+            max={Math.max(0, timeline.length - 1)}
+            value={Math.min(cursorIdx, Math.max(0, timeline.length - 1))}
+            disabled={timeline.length < 2}
             onChange={(e) => {
               setPlaying(false);
               setCursorIdx(Number(e.target.value));
             }}
             aria-label="Pit-Wall timeline scrubber"
-            className="h-1.5 flex-1 cursor-pointer accent-primary"
+            className="h-1.5 min-w-[120px] flex-1 cursor-pointer accent-primary disabled:opacity-40"
           />
           <span className="hidden text-[11px] text-slate-400 sm:inline">
             {formatDuration(currElapsed)} / {formatDuration(activity.elapsedTimeSec)}
           </span>
-          <div className="flex rounded-xl border border-slate-700 bg-black/70 p-0.5 text-[10px] font-bold">
+          <div className="ml-auto flex rounded-xl border border-slate-700 bg-black/70 p-0.5 text-[10px] font-bold">
             {([1, 2, 4, 10, 20] as const).map((s) => (
               <button
                 key={s}

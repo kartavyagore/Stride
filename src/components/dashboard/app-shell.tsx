@@ -121,6 +121,12 @@ export function AppShell({
     setPendingHref(null);
   }, [pathname]);
 
+  React.useEffect(() => {
+    if (!pendingHref) return;
+    const timer = window.setTimeout(() => setPendingHref(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [pendingHref]);
+
   const isRouteActive = (href: string) => {
     if (pendingHref) {
       return pendingHref === href || (href !== "/dashboard" && pendingHref.startsWith(`${href}/`));
@@ -170,16 +176,19 @@ export function AppShell({
   };
 
   const handleSignOut = async () => {
-    if (userId) {
-      lockPinSession(userId);
+    try {
+      if (userId) {
+        lockPinSession(userId);
+      }
+      const supabase = createSupabaseBrowserClient();
+      if (supabase) {
+        await supabase.auth.signOut().catch(() => {});
+      }
+      await fetch("/api/auth/session-mark?revokeDevice=1", { method: "DELETE" }).catch(() => {});
+    } finally {
+      router.push("/login");
+      router.refresh();
     }
-    const supabase = createSupabaseBrowserClient();
-    if (supabase) {
-      await supabase.auth.signOut();
-    }
-    await fetch("/api/auth/session-mark?revokeDevice=1", { method: "DELETE" }).catch(() => {});
-    router.push("/login");
-    router.refresh();
   };
 
   return (

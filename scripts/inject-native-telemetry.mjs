@@ -96,7 +96,9 @@ public class StrideTelemetryPlugin extends Plugin implements SensorEventListener
     @PluginMethod
     public void getCapabilities(PluginCall call) {
         JSObject ret = new JSObject();
-        ret.put("hasRawGnss", Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && locationManager != null);
+        boolean hasGpsFeature = getContext().getPackageManager()
+                .hasSystemFeature(PackageManager.FEATURE_LOCATION_GPS);
+        ret.put("hasRawGnss", Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && locationManager != null && hasGpsFeature);
         ret.put("hasAccelerometer", accelSensor != null);
         ret.put("hasGyroscope", gyroSensor != null);
         ret.put("androidApi", Build.VERSION.SDK_INT);
@@ -128,6 +130,7 @@ public class StrideTelemetryPlugin extends Plugin implements SensorEventListener
         gnssCallback = new GnssMeasurementsEvent.Callback() {
             @Override
             public void onGnssMeasurementsReceived(GnssMeasurementsEvent event) {
+                if (event == null || event.getMeasurements() == null) return;
                 long now = System.currentTimeMillis();
                 // Throttle to 1 Hz to keep WebView & battery ultra-light
                 if (now - lastGnssEmitMs < 950L) return;
@@ -136,20 +139,23 @@ public class StrideTelemetryPlugin extends Plugin implements SensorEventListener
                 JSObject payload = new JSObject();
                 payload.put("timestampMs", now);
                 GnssClock clock = event.getClock();
-                if (clock != null && clock.hasBiasNanos()) {
+                if (clock != null && clock.hasBiasNanos() && Double.isFinite(clock.getBiasNanos())) {
                     payload.put("clockBiasNanos", clock.getBiasNanos());
                 }
 
                 JSArray list = new JSArray();
                 for (GnssMeasurement m : event.getMeasurements()) {
+                    if (m == null || !Double.isFinite(m.getCn0DbHz())) continue;
                     JSObject sv = new JSObject();
                     sv.put("svid", m.getSvid());
                     sv.put("constellation", constellationName(m.getConstellationType()));
                     sv.put("cn0DbHz", m.getCn0DbHz());
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && m.hasCarrierFrequencyHz()) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && m.hasCarrierFrequencyHz() && Float.isFinite(m.getCarrierFrequencyHz())) {
                         sv.put("carrierFreqHz", m.getCarrierFrequencyHz());
                     }
-                    sv.put("timeOffsetNanos", m.getTimeOffsetNanos());
+                    if (Double.isFinite(m.getTimeOffsetNanos())) {
+                        sv.put("timeOffsetNanos", m.getTimeOffsetNanos());
+                    }
                     sv.put("receivedSvTimeNanos", m.getReceivedSvTimeNanos());
                     sv.put("multipathIndicator", m.getMultipathIndicator());
                     list.put(sv);
@@ -232,6 +238,10 @@ public class StrideTelemetryPlugin extends Plugin implements SensorEventListener
 
     @Override
     public void onSensorChanged(SensorEvent event) {
+        if (event == null || event.sensor == null || event.values == null || event.values.length < 3) return;
+        if (!Float.isFinite(event.values[0]) || !Float.isFinite(event.values[1]) || !Float.isFinite(event.values[2])) {
+            return;
+        }
         if (event.sensor.getType() == Sensor.TYPE_ACCELEROMETER) {
             lastAcc[0] = event.values[0];
             lastAcc[1] = event.values[1];
@@ -294,6 +304,10 @@ if (!mainActivitySrc.includes("StrideTelemetryPlugin.class")) {
       /public class MainActivity extends BridgeActivity\s*\{/,
       `public class MainActivity extends BridgeActivity {\n    @Override\n    public void onCreate(Bundle savedInstanceState) {\n        registerPlugin(StrideTelemetryPlugin.class);\n        super.onCreate(savedInstanceState);\n    }\n`
     );
+  }
+  if (!updated.includes("StrideTelemetryPlugin.class")) {
+    console.error("Failed to register StrideTelemetryPlugin inside MainActivity.java — check class signature.");
+    process.exit(1);
   }
   fs.writeFileSync(mainActivityPath, updated, "utf8");
   console.log("Registered StrideTelemetryPlugin inside MainActivity.java.");

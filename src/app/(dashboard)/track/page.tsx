@@ -7,12 +7,20 @@ export const metadata = {
   title: "Live GPS Tracker",
 };
 
+import type { SportType } from "@/types/domain";
+
+const VALID_SPORTS: ReadonlySet<string> = new Set(["running", "walking", "hiking", "cycling"]);
+
 export default async function TrackPage({
   searchParams,
 }: {
-  searchParams: Promise<{ routeId?: string; ghostActivityId?: string }>;
+  searchParams: Promise<{ routeId?: string; ghostActivityId?: string; sport?: string }>;
 }) {
-  const { routeId, ghostActivityId } = await searchParams;
+  const { routeId, ghostActivityId, sport } = await searchParams;
+  const initialSport: SportType | undefined =
+    sport && VALID_SPORTS.has(sport.toLowerCase())
+      ? (sport.toLowerCase() as SportType)
+      : undefined;
   const configured = isSupabaseConfigured();
   let unit: "km" | "mi" = "km";
   let defaultVisibility: "public" | "followers" | "private" = "followers";
@@ -48,6 +56,7 @@ export default async function TrackPage({
         maxHeartRate={maxHeartRate}
         guideRouteId={routeId}
         ghostActivityId={ghostActivityId}
+        initialSport={initialSport}
       />
     </div>
   );

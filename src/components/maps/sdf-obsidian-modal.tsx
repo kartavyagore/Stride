@@ -262,6 +262,8 @@ export function SdfObsidianModal({
   const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
   const rafRef = React.useRef<number | null>(null);
   const recorderRef = React.useRef<MediaRecorder | null>(null);
+  const captureStreamRef = React.useRef<MediaStream | null>(null);
+  const cancelRecordRef = React.useRef(false);
   const progressRef = React.useRef(0);
   const playingRef = React.useRef(true);
   const speedRef = React.useRef<1 | 2 | 4>(1);
@@ -275,11 +277,65 @@ export function SdfObsidianModal({
   const [hudSample, setHudSample] = React.useState<ReplaySample | null>(null);
   const [shaderError, setShaderError] = React.useState<string | null>(null);
   const [recording, setRecording] = React.useState(false);
+  const [savingVideo, setSavingVideo] = React.useState(false);
   const [readyBlob, setReadyBlob] = React.useState<{ blob: Blob; filename: string; mimeType: string } | null>(null);
+
+  const stopRecordingCleanly = React.useCallback((cancel: boolean) => {
+    cancelRecordRef.current = cancel;
+    const rec = recorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      try {
+        if (rec.state === "recording" && typeof rec.requestData === "function") {
+          rec.requestData();
+        }
+      } catch {
+        // ignore requestData errors on older WebViews
+      }
+      try {
+        rec.stop();
+      } catch {
+        captureStreamRef.current?.getTracks().forEach((t) => t.stop());
+        captureStreamRef.current = null;
+        recorderRef.current = null;
+        setRecording(false);
+      }
+    } else if (cancel) {
+      captureStreamRef.current?.getTracks().forEach((t) => t.stop());
+      captureStreamRef.current = null;
+      recorderRef.current = null;
+      setRecording(false);
+    }
+  }, []);
 
   React.useEffect(() => {
     playingRef.current = playing;
+    const rec = recorderRef.current;
+    if (!rec) return;
+    try {
+      if (!playing && rec.state === "recording") rec.pause();
+      else if (playing && rec.state === "paused") rec.resume();
+    } catch {
+      // ignore if browser lacks pause/resume support
+    }
   }, [playing]);
+
+  // Escape key & body scroll lock while modal is open
+  React.useEffect(() => {
+    if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        stopRecordingCleanly(true);
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open, onClose, stopRecordingCleanly]);
   React.useEffect(() => {
     speedRef.current = speedMult;
   }, [speedMult]);
@@ -368,8 +424,11 @@ export function SdfObsidianModal({
 
       const accent = hexToVec3(accentColor);
       progressRef.current = 0;
+      cancelRecordRef.current = false;
       setShaderError(null);
       setReadyBlob(null);
+      setRecording(false);
+      setSavingVideo(false);
       setProgressPermille(0);
       setPlaying(true);
 
@@ -420,12 +479,8 @@ export function SdfObsidianModal({
           if (next >= 1) {
             progressRef.current = 1;
             setPlaying(false);
-            if (recorderRef.current && recorderRef.current.state === "recording") {
-              try {
-                recorderRef.current.stop();
-              } catch {
-                // ignore
-              }
+            if (recorderRef.current && recorderRef.current.state !== "inactive") {
+              stopRecordingCleanly(false);
             }
           } else {
             progressRef.current = next;
@@ -506,6 +561,7 @@ export function SdfObsidianModal({
 
     return () => {
       disposed = true;
+      cancelRecordRef.current = true;
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       if (recorderRef.current && recorderRef.current.state !== "inactive") {
         try {
@@ -514,13 +570,16 @@ export function SdfObsidianModal({
           // ignore
         }
       }
+      recorderRef.current = null;
+      captureStreamRef.current?.getTracks().forEach((t) => t.stop());
+      captureStreamRef.current = null;
       if (gl) {
         if (prog) gl.deleteProgram(prog);
         if (tex) gl.deleteTexture(tex);
         if (vao) gl.deleteVertexArray(vao);
       }
     };
-  }, [open, worldRoute, track, accentColor]);
+  }, [open, worldRoute, track, accentColor, stopRecordingCleanly]);
 
   const handleRecord = () => {
     const canvas = canvasRef.current;
@@ -528,47 +587,107 @@ export function SdfObsidianModal({
       toast.error("Video capture isn't supported in this browser.");
       return;
     }
-    if (recording && recorderRef.current?.state === "recording") {
-      recorderRef.current.stop();
+    if (recording && recorderRef.current && recorderRef.current.state !== "inactive") {
+      stopRecordingCleanly(false);
       return;
     }
-    const stream = canvas.captureStream(30);
-    const mime =
-      ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm", "video/mp4"].find((m) =>
-        MediaRecorder.isTypeSupported?.(m)
-      ) || "video/webm";
-    const rec = new MediaRecorder(stream, { mimeType: mime });
-    const chunks: BlobPart[] = [];
-    rec.ondataavailable = (e) => e.data?.size > 0 && chunks.push(e.data);
-    rec.onstop = () => {
+
+    let stream: MediaStream;
+    try {
+      stream = canvas.captureStream(30);
+    } catch {
+      toast.error("Could not capture WebGL canvas on this device.");
+      return;
+    }
+    if (stream.getVideoTracks().length === 0) {
       stream.getTracks().forEach((t) => t.stop());
+      toast.error("No video track available from the SDF canvas.");
+      return;
+    }
+
+    try {
+      const supportedMime = [
+        "video/webm;codecs=vp9",
+        "video/webm;codecs=vp8",
+        "video/webm",
+        "video/mp4;codecs=avc1",
+        "video/mp4",
+      ].find(
+        (m) => typeof MediaRecorder.isTypeSupported === "function" && MediaRecorder.isTypeSupported(m)
+      );
+      const rec = new MediaRecorder(stream, supportedMime ? { mimeType: supportedMime } : undefined);
+      const resolvedMime = (rec.mimeType || supportedMime || "video/webm").split(";")[0];
+      const ext = resolvedMime.includes("mp4") ? "mp4" : "webm";
+      const chunks: BlobPart[] = [];
+      cancelRecordRef.current = false;
+      captureStreamRef.current = stream;
+      recorderRef.current = rec;
+
+      rec.ondataavailable = (e) => {
+        if (e.data?.size > 0) chunks.push(e.data);
+      };
+      rec.onerror = () => {
+        captureStreamRef.current?.getTracks().forEach((t) => t.stop());
+        captureStreamRef.current = null;
+        recorderRef.current = null;
+        setRecording(false);
+        toast.error("SDF video recording failed.");
+      };
+      rec.onstop = () => {
+        captureStreamRef.current?.getTracks().forEach((t) => t.stop());
+        captureStreamRef.current = null;
+        recorderRef.current = null;
+        setRecording(false);
+        if (cancelRecordRef.current) return;
+        const blob = new Blob(chunks, { type: resolvedMime });
+        if (blob.size > 0) {
+          const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40) || "obsidian";
+          setReadyBlob({ blob, filename: `stride-${slug}-sdf.${ext}`, mimeType: resolvedMime });
+          toast.success("Obsidian SDF video ready to download!");
+        } else {
+          toast.error("Recording produced an empty video on this device.");
+        }
+      };
+
+      setReadyBlob(null);
+      progressRef.current = 0;
+      setSpeedMult(1);
+      setPlaying(true);
+      setRecording(true);
+      rec.start(250);
+      toast.info("Recording procedural SDF Obsidian replay (0 KB map tiles)…");
+    } catch {
+      stream.getTracks().forEach((t) => t.stop());
+      captureStreamRef.current = null;
+      recorderRef.current = null;
       setRecording(false);
-      const ext = mime.includes("mp4") ? "mp4" : "webm";
-      const blob = new Blob(chunks, { type: mime.split(";")[0] });
-      if (blob.size > 0) {
-        const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40) || "obsidian";
-        setReadyBlob({ blob, filename: `stride-${slug}-sdf.${ext}`, mimeType: blob.type });
-        toast.success("Obsidian SDF video ready to download!");
-      }
-    };
-    recorderRef.current = rec;
-    progressRef.current = 0;
-    setSpeedMult(1);
-    setPlaying(true);
-    setRecording(true);
-    rec.start(250);
-    toast.info("Recording procedural SDF Obsidian replay (0 KB map tiles)…");
+      toast.error("Could not start video recording on this device.");
+    }
   };
 
   const handleSaveBlob = async () => {
     if (!readyBlob) return;
-    await saveMediaFile({
-      blob: readyBlob.blob,
-      filename: readyBlob.filename,
-      mimeType: readyBlob.mimeType,
-      title: `${title} · SDF Obsidian`,
-      text: `Procedural ray-marched Obsidian replay for ${title}`,
-    });
+    setSavingVideo(true);
+    try {
+      const res = await saveMediaFile({
+        blob: readyBlob.blob,
+        filename: readyBlob.filename,
+        mimeType: readyBlob.mimeType,
+        title: `${title} · SDF Obsidian`,
+        text: `Procedural ray-marched Obsidian replay for ${title}`,
+      });
+      if (res.method === "cancelled") {
+        toast.info("Save cancelled.");
+      } else if (!res.ok) {
+        toast.error(res.error || "Could not save SDF video.");
+      } else {
+        toast.success("Obsidian SDF video saved!");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to save SDF video.");
+    } finally {
+      setSavingVideo(false);
+    }
   };
 
   if (!open) return null;
@@ -593,7 +712,15 @@ export function SdfObsidianModal({
             {recording ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Video className="h-3.5 w-3.5" />}
             {recording ? "Stop" : "Record"}
           </Button>
-          <Button size="icon" variant="secondary" onClick={onClose} aria-label="Close SDF Obsidian Replay">
+          <Button
+            size="icon"
+            variant="secondary"
+            onClick={() => {
+              stopRecordingCleanly(true);
+              onClose();
+            }}
+            aria-label="Close SDF Obsidian Replay"
+          >
             <X className="h-5 w-5" />
           </Button>
         </div>
@@ -614,10 +741,21 @@ export function SdfObsidianModal({
         {readyBlob && (
           <div className="mx-auto mb-3 flex max-w-xl items-center justify-between rounded-xl border border-accent/40 bg-accent/15 px-3 py-2 text-xs">
             <span className="font-semibold text-emerald-100">SDF Video Ready</span>
-            <Button size="sm" variant="accent" onClick={() => void handleSaveBlob()}>
-              <Download className="h-3.5 w-3.5" />
-              <Share2 className="h-3.5 w-3.5" />
-              Save / Share
+            <Button
+              size="sm"
+              variant="accent"
+              disabled={savingVideo}
+              onClick={() => void handleSaveBlob()}
+            >
+              {savingVideo ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <>
+                  <Download className="h-3.5 w-3.5" />
+                  <Share2 className="h-3.5 w-3.5" />
+                </>
+              )}
+              {savingVideo ? "Saving…" : "Save / Share"}
             </Button>
           </div>
         )}

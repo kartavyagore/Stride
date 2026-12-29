@@ -238,7 +238,7 @@ export function CityHeatmapClient({
           mode: s.kdeMode,
         }
       );
-    } else if (kdeCanvasRef.current) {
+    } else if (engine && engine.backend === "canvas2d" && kdeCanvasRef.current) {
       const c = kdeCanvasRef.current;
       const ctx = c.getContext("2d");
       ctx?.clearRect(0, 0, c.width, c.height);

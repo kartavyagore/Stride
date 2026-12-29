@@ -5,7 +5,12 @@ import { useRouter } from "next/navigation";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { Command, Loader2, Rocket, Send, X } from "lucide-react";
-import { CoachMarkdown, CoachToolCard } from "@/components/ai/coach-tool-cards";
+import { toast } from "sonner";
+import {
+  CoachMarkdown,
+  CoachToolCard,
+  isSafeInternalPath,
+} from "@/components/ai/coach-tool-cards";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -31,20 +36,28 @@ export function MissionControlPalette() {
     []
   );
 
-  const { messages, sendMessage, status, error, stop } = useChat({
+  const { messages, sendMessage, status, error, stop, clearError } = useChat({
     id: "mission-control-palette",
     transport,
   });
   const isBusy = status === "submitted" || status === "streaming";
+
+  const closePalette = React.useCallback(() => {
+    stop();
+    setOpen(false);
+  }, [stop]);
 
   // Global Cmd+K / Ctrl+K shortcut & header trigger event (no floating mobile obstruction!)
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setOpen((v) => !v);
+        setOpen((v) => {
+          if (v) stop();
+          return !v;
+        });
       } else if (e.key === "Escape" && open) {
-        setOpen(false);
+        closePalette();
       }
     };
     const onCustomOpen = () => setOpen(true);
@@ -54,10 +67,21 @@ export function MissionControlPalette() {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("stride:open-mission-ai", onCustomOpen);
     };
+  }, [open, stop, closePalette]);
+
+  // Lock body scroll while palette is open
+  React.useEffect(() => {
+    if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
   }, [open]);
 
-  // Execute fresh `dispatchUiAction` directives automatically
+  // Execute fresh `dispatchUiAction` directives automatically only while open
   React.useEffect(() => {
+    if (!open) return;
     for (const msg of messages) {
       if (msg.role !== "assistant") continue;
       for (const part of msg.parts) {
@@ -68,20 +92,25 @@ export function MissionControlPalette() {
         if (executedActionIdsRef.current.has(id)) continue;
         const clientAction = (tp.output as { clientAction?: { targetPath?: string } } | undefined)
           ?.clientAction;
-        if (clientAction?.targetPath && clientAction.targetPath.startsWith("/")) {
+        if (isSafeInternalPath(clientAction?.targetPath)) {
           executedActionIdsRef.current.add(id);
-          setOpen(false);
+          closePalette();
           router.push(clientAction.targetPath);
         }
       }
     }
-  }, [messages, router]);
+  }, [open, messages, router, closePalette]);
 
   const submit = async (text: string) => {
     const trimmed = text.trim();
     if (!trimmed || isBusy) return;
     setInput("");
-    await sendMessage({ text: trimmed });
+    clearError?.();
+    try {
+      await sendMessage({ text: trimmed });
+    } catch {
+      toast.error("Mission Control AI request failed.");
+    }
   };
 
   return (
@@ -94,7 +123,7 @@ export function MissionControlPalette() {
           aria-modal="true"
           aria-label="Mission Control AI Command Palette"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setOpen(false);
+            if (e.target === e.currentTarget) closePalette();
           }}
         >
           <div className="flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-primary/35 bg-surface shadow-2xl">
@@ -111,10 +140,7 @@ export function MissionControlPalette() {
               <Button
                 size="icon"
                 variant="ghost"
-                onClick={() => {
-                  stop();
-                  setOpen(false);
-                }}
+                onClick={closePalette}
                 aria-label="Close Mission Control palette"
               >
                 <X className="h-4 w-4" />

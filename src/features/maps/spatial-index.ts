@@ -250,14 +250,17 @@ export function simplifyPolylineRDP(
   coords: Array<[number, number]>,
   epsilonMeters: number
 ): Array<[number, number]> {
-  const n = coords.length;
+  const finiteCoords = coords.filter(
+    (c) => Number.isFinite(c[0]) && Number.isFinite(c[1])
+  );
+  const n = finiteCoords.length;
   if (n <= 2 || !Number.isFinite(epsilonMeters) || epsilonMeters <= 0) {
-    return coords;
+    return finiteCoords;
   }
 
   // Average latitude for cosine-scaled equirectangular projection
   let latSum = 0;
-  for (let i = 0; i < n; i++) latSum += coords[i][1];
+  for (let i = 0; i < n; i++) latSum += finiteCoords[i][1];
   const cosLat = Math.max(0.05, Math.cos((latSum / n) * DEG_TO_RAD));
 
   const keep = new Uint8Array(n);
@@ -272,18 +275,18 @@ export function simplifyPolylineRDP(
     const start = stack.pop()!;
     if (end - start <= 1) continue;
 
-    const aLng = coords[start][0];
-    const aLat = coords[start][1];
-    const bLng = coords[end][0];
-    const bLat = coords[end][1];
+    const aLng = finiteCoords[start][0];
+    const aLat = finiteCoords[start][1];
+    const bLng = finiteCoords[end][0];
+    const bLat = finiteCoords[end][1];
 
     let maxDist = -1;
     let maxIdx = -1;
 
     for (let i = start + 1; i < end; i++) {
       const d = perpendicularDistanceMeters(
-        coords[i][0],
-        coords[i][1],
+        finiteCoords[i][0],
+        finiteCoords[i][1],
         aLng,
         aLat,
         bLng,
@@ -305,7 +308,7 @@ export function simplifyPolylineRDP(
 
   const out: Array<[number, number]> = [];
   for (let i = 0; i < n; i++) {
-    if (keep[i]) out.push(coords[i]);
+    if (keep[i]) out.push(finiteCoords[i]);
   }
   return out;
 }
@@ -364,7 +367,8 @@ export class AdaptiveRouteIndex<T = unknown> {
     const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
     const visible = this.tree.query(viewport);
     const simplify = options.simplificationEnabled !== false;
-    const zoomBucket = Math.floor(Math.max(0, Math.min(20, zoom)) * 2) / 2;
+    const safeZoom = Number.isFinite(zoom) ? zoom : 12;
+    const zoomBucket = Math.floor(Math.max(0, Math.min(20, safeZoom)) * 2) / 2;
     const epsilonMeters = simplify
       ? zoomToEpsilonMeters(zoomBucket, this.worldLat, options.pixelTolerance ?? 1.25)
       : 0;

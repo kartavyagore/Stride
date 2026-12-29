@@ -36,6 +36,24 @@ import type { UnitSystem } from "@/types/domain";
 import { formatDistance, formatDuration, formatPace } from "@/utils/format";
 
 /**
+ * Validates that a navigation target is a safe same-origin relative path.
+ * Rejects protocol-relative URLs (`//evil.com`), backslashes (`/\evil.com`),
+ * control characters, and non-relative schemes (`javascript:`, `https://...`).
+ */
+export function isSafeInternalPath(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return false;
+  if (trimmed.includes("\\") || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed, "https://stride.local");
+    return parsed.origin === "https://stride.local";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Lightweight, safe React markdown renderer (no dangerouslySetInnerHTML!)
  * supporting headings, bold text, bullet lists, inline code, and provenance highlighting.
  */
@@ -397,7 +415,7 @@ export function CoachToolCard({
           <CheckCircle2 className="h-4 w-4 shrink-0 text-accent" />
           <span>{String(data.summary ?? data.error ?? "Action completed.")}</span>
         </div>
-        {typeof data.href === "string" && (
+        {typeof data.href === "string" && isSafeInternalPath(data.href) && (
           <Link
             href={data.href}
             className="shrink-0 font-semibold text-accent hover:underline"
@@ -479,15 +497,21 @@ export function CoachToolCard({
         <div className="grid grid-cols-3 gap-2 text-center text-[11px]">
           <div className="rounded-lg bg-card p-2">
             <p className="text-muted-foreground">Glycogen</p>
-            <p className="font-mono font-bold text-amber-300">{String(data.minGlycogenPct)}%</p>
+            <p className="font-mono font-bold text-amber-300">
+              {data.minGlycogenPct != null ? `${String(data.minGlycogenPct)}%` : "—"}
+            </p>
           </div>
           <div className="rounded-lg bg-card p-2">
             <p className="text-muted-foreground">Aerobic W&apos;</p>
-            <p className="font-mono font-bold text-emerald-300">{String(data.minAerobicPct)}%</p>
+            <p className="font-mono font-bold text-emerald-300">
+              {data.minAerobicPct != null ? `${String(data.minAerobicPct)}%` : "—"}
+            </p>
           </div>
           <div className="rounded-lg bg-card p-2">
             <p className="text-muted-foreground">CNS</p>
-            <p className="font-mono font-bold text-sky-300">{String(data.minCnsPct)}%</p>
+            <p className="font-mono font-bold text-sky-300">
+              {data.minCnsPct != null ? `${String(data.minCnsPct)}%` : "—"}
+            </p>
           </div>
         </div>
       </div>
@@ -540,7 +564,9 @@ export function CoachToolCard({
           Root: {String(data.merkleRoot ?? "")}
         </p>
         <p className="text-[11px] text-muted-foreground">
-          {claims.distanceBandKm} · {claims.dateWindow} · zero GPS coordinates exposed
+          {[claims.distanceBandKm, claims.dateWindow, "zero GPS coordinates exposed"]
+            .filter(Boolean)
+            .join(" · ")}
         </p>
       </div>
     );
@@ -548,17 +574,19 @@ export function CoachToolCard({
 
   // 12. UI Orchestration Launcher Pill
   if (toolName === "dispatchUiAction" && data.clientAction) {
-    const action = data.clientAction as { targetPath: string; label: string };
-    return (
-      <Link
-        href={action.targetPath}
-        className="my-2 inline-flex items-center gap-2 rounded-xl border border-primary/40 bg-primary/15 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-primary/25"
-      >
-        <Rocket className="h-3.5 w-3.5 text-primary" />
-        Launch {action.label}
-        <ArrowRight className="h-3.5 w-3.5" />
-      </Link>
-    );
+    const action = data.clientAction as { targetPath?: string; label?: string };
+    if (isSafeInternalPath(action.targetPath)) {
+      return (
+        <Link
+          href={action.targetPath}
+          className="my-2 inline-flex items-center gap-2 rounded-xl border border-primary/40 bg-primary/15 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-primary/25"
+        >
+          <Rocket className="h-3.5 w-3.5 text-primary" />
+          Launch {action.label || "View"}
+          <ArrowRight className="h-3.5 w-3.5" />
+        </Link>
+      );
+    }
   }
 
   // Fallback compact badge
@@ -571,10 +599,21 @@ export function CoachToolCard({
 }
 
 function AgentConfirmGateCard({ summary, token }: { summary: string; token: string }) {
-  const [state, setState] = React.useState<"idle" | "busy" | "done" | "cancelled">("idle");
+  const [state, setState] = React.useState<"idle" | "busy" | "done" | "cancelled" | "expired">("idle");
   const [resultMsg, setResultMsg] = React.useState<string | null>(null);
+  const inFlightRef = React.useRef(false);
+  const mountedRef = React.useRef(true);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleConfirm = async () => {
+    if (inFlightRef.current || state !== "idle") return;
+    inFlightRef.current = true;
     setState("busy");
     try {
       const res = await fetch("/api/ai/actions/execute", {
@@ -583,24 +622,35 @@ function AgentConfirmGateCard({ summary, token }: { summary: string; token: stri
         body: JSON.stringify({ token }),
       });
       const body = await res.json().catch(() => ({}));
+      if (!mountedRef.current) return;
       if (!res.ok) {
-        toast.error(body.error || "Action failed.");
-        setState("idle");
+        const msg = String(body.error || "Action failed.");
+        if (res.status === 410 || /expired|invalid token/i.test(msg)) {
+          setState("expired");
+          setResultMsg(msg);
+          toast.error("Confirmation token expired — ask Mission AI to prepare a new one.");
+        } else {
+          toast.error(msg);
+          setState("idle");
+        }
         return;
       }
       setResultMsg(body.summary || "Action executed.");
       setState("done");
       toast.success(body.summary || "Confirmed & executed.");
     } catch {
+      if (!mountedRef.current) return;
       toast.error("Network error while executing action.");
       setState("idle");
+    } finally {
+      inFlightRef.current = false;
     }
   };
 
   if (state === "done") {
     return (
       <div className="my-2 flex items-center gap-2 rounded-2xl border border-accent/40 bg-accent/10 px-3.5 py-2.5 text-xs text-emerald-200">
-        <CheckCircle2 className="h-4 w-4 text-accent" />
+        <CheckCircle2 className="h-4 w-4 shrink-0 text-accent" />
         <span>{resultMsg}</span>
       </div>
     );
@@ -614,10 +664,18 @@ function AgentConfirmGateCard({ summary, token }: { summary: string; token: stri
     );
   }
 
+  if (state === "expired") {
+    return (
+      <div className="my-2 rounded-2xl border border-warning/40 bg-warning/10 px-3.5 py-2 text-xs text-amber-200">
+        {resultMsg || "This confirmation token expired."} Ask Mission AI again to confirm.
+      </div>
+    );
+  }
+
   return (
-    <div className="my-2 space-y-2.5 rounded-2xl border border-danger/45 bg-danger/10 p-3.5 text-xs">
+    <div className="my-2 space-y-2.5 rounded-2xl border border-destructive/45 bg-destructive/10 p-3.5 text-xs">
       <div className="flex items-start gap-2 text-rose-100">
-        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
+        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
         <div>
           <p className="font-bold uppercase tracking-wider text-rose-300">
             Confirmation Required

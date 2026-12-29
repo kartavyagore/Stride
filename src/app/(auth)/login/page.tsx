@@ -40,6 +40,7 @@ function PasscodeLoginInner() {
   const [error, setError] = React.useState<string | null>(null);
   const [remaining, setRemaining] = React.useState<number | null>(null);
 
+  const passkeyLoadingRef = React.useRef(false);
   // Refs avoid calling fetch inside React state updaters (prevents StrictMode double-submit)
   const passcodeRef = React.useRef("");
   const submittingRef = React.useRef(false);
@@ -78,14 +79,15 @@ function PasscodeLoginInner() {
   }, []);
 
   const handlePasskeyLogin = React.useCallback(async () => {
-    if (passkeyLoading || submittingRef.current) return;
+    if (passkeyLoadingRef.current || submittingRef.current) return;
+    passkeyLoadingRef.current = true;
     setPasskeyLoading(true);
     setError(null);
     try {
       const optRes = await fetch("/api/auth/passkey/login/options", {
         method: "POST",
       });
-      const options = await optRes.json();
+      const options = await optRes.json().catch(() => ({}));
       if (!optRes.ok) {
         setError(options.error || "Could not start fingerprint sign-in.");
         return;
@@ -117,9 +119,10 @@ function PasscodeLoginInner() {
         setError("Fingerprint sign-in failed. Enter your backup passcode below.");
       }
     } finally {
+      passkeyLoadingRef.current = false;
       setPasskeyLoading(false);
     }
-  }, [passkeyLoading, router, nextPath, trustedDays]);
+  }, [router, nextPath, trustedDays]);
 
   const submitPasscode = React.useCallback(
     async (candidate: string) => {
@@ -166,7 +169,7 @@ function PasscodeLoginInner() {
 
   const handleDigit = React.useCallback(
     (digit: string) => {
-      if (submittingRef.current || passkeyLoading || configured === false) return;
+      if (submittingRef.current || passkeyLoadingRef.current || configured === false) return;
       if (passcodeRef.current.length >= length) return;
       setError(null);
       const next = passcodeRef.current + digit;
@@ -176,7 +179,7 @@ function PasscodeLoginInner() {
         void submitPasscode(next);
       }
     },
-    [configured, length, passkeyLoading, submitPasscode]
+    [configured, length, submitPasscode]
   );
 
   const handleBack = React.useCallback(() => {

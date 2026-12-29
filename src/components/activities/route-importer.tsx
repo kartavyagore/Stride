@@ -47,6 +47,8 @@ export function RouteImporter({
       toast.success(`Imported "${data.activity.title}" successfully!`);
       router.push(`/activities/${data.activity.id}`);
       router.refresh();
+    } catch {
+      toast.error("Network error while importing file.");
     } finally {
       setUploading(false);
     }

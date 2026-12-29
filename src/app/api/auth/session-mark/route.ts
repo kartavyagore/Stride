@@ -1,65 +1,46 @@
-import { NextResponse, type NextRequest } from "next/server";
-import { revokeTrustedDeviceByToken } from "@/lib/security/trusted-device";
+import { NextResponse } from "next/server";
 import {
   getSessionStartCookieOptions,
   getSessionStartDeleteCookieOptions,
-  getTrustedDeviceDeleteCookieOptions,
   getTrustedDeviceMaxAgeMs,
   isRequestHttps,
   SESSION_START_COOKIE,
-  TRUSTED_DEVICE_COOKIE,
 } from "@/lib/supabase/cookie-options";
-import {
-  createSupabaseAdminClient,
-  getAuthenticatedUser,
-} from "@/lib/supabase/server";
+import { getAuthenticatedUser } from "@/lib/supabase/server";
 
 /**
- * Stamps the start of a fresh persistent login window (default 90 days) right after sign-in.
+ * Stamps the HttpOnly session clock anchored to server-authoritative
+ * `user.last_sign_in_at` so authenticated callers cannot indefinitely extend
+ * their session clock by calling POST repeatedly.
  */
-export async function POST(request: NextRequest) {
+export async function POST(request: Request) {
   const { user } = await getAuthenticatedUser();
   if (!user) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
   }
 
+  const serverSignInMs = user.last_sign_in_at ? Date.parse(user.last_sign_in_at) : NaN;
+  const anchorMs = Number.isFinite(serverSignInMs) ? serverSignInMs : Date.now();
   const isHttps = isRequestHttps(request);
   const res = NextResponse.json({
     ok: true,
-    expiresAt: new Date(Date.now() + getTrustedDeviceMaxAgeMs()).toISOString(),
+    expiresAt: new Date(anchorMs + getTrustedDeviceMaxAgeMs()).toISOString(),
   });
   res.cookies.set(
     SESSION_START_COOKIE,
-    String(Date.now()),
+    String(anchorMs),
     getSessionStartCookieOptions(isHttps)
   );
   return res;
 }
 
-export async function DELETE(request: NextRequest) {
+export async function DELETE(request: Request) {
   const isHttps = isRequestHttps(request);
-  const revokeDevice = new URL(request.url).searchParams.get("revokeDevice") === "1";
-
-  if (revokeDevice) {
-    const rawToken = request.cookies.get(TRUSTED_DEVICE_COOKIE)?.value;
-    const admin = createSupabaseAdminClient();
-    if (admin && rawToken) {
-      await revokeTrustedDeviceByToken(admin, rawToken).catch(() => {});
-    }
-  }
-
   const res = NextResponse.json({ ok: true });
   res.cookies.set(
     SESSION_START_COOKIE,
     "",
     getSessionStartDeleteCookieOptions(isHttps)
   );
-  if (revokeDevice) {
-    res.cookies.set(
-      TRUSTED_DEVICE_COOKIE,
-      "",
-      getTrustedDeviceDeleteCookieOptions(isHttps)
-    );
-  }
   return res;
 }

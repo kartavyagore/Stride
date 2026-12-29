@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { checkRateLimit } from "@/lib/security/rate-limit";
 import { getAuthenticatedUser } from "@/lib/supabase/server";
 import { createCommentSchema } from "@/lib/validation/schemas";
 
@@ -11,6 +12,11 @@ export async function POST(
   const { user, supabase } = await getAuthenticatedUser();
   if (!user || !supabase) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+  }
+
+  const limit = await checkRateLimit(`social_comment:${user.id}`, 20, 60);
+  if (!limit.allowed) {
+    return NextResponse.json({ error: "Comment rate limit exceeded." }, { status: 429 });
   }
 
   const { id } = await context.params;

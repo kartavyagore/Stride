@@ -86,11 +86,18 @@ export function minettiCostJPerKgM(gradeFraction: number): number {
 function aeroCostJPerKgM(speedMps: number, headwindMps: number, massKg: number): number {
   const rho = 1.18; // sea-level warm air density kg/m^3
   const cda = 0.24; // upright human effective drag area m^2
-  const vRel = speedMps + headwindMps;
-  // Only drag power divided by speed adds metabolic cost per meter (~22% muscle efficiency)
+  const safeSpeed = Number.isFinite(speedMps) ? Math.max(0, speedMps) : 0;
+  const safeWind = Number.isFinite(headwindMps) ? Math.max(-20, Math.min(20, headwindMps)) : 0;
+  const vRel = safeSpeed + safeWind;
   const dragForce = 0.5 * rho * cda * vRel * Math.abs(vRel);
   const efficiency = 0.24;
-  return (dragForce / Math.max(35, massKg)) / efficiency;
+  // Against a headwind (dragForce > 0), muscles pay 1/efficiency metabolic cost per Joule.
+  // With a tailwind (dragForce < 0), muscles do NOT regenerate ATP at 1/efficiency — cap
+  // mechanical tailwind assistance at 1x work saved and max 1.5 J/(kg*m).
+  if (dragForce >= 0) {
+    return (dragForce / Math.max(35, massKg)) / efficiency;
+  }
+  return Math.max(-1.5, dragForce / Math.max(35, massKg));
 }
 
 function segmentEnergyJPerKg(
@@ -99,7 +106,8 @@ function segmentEnergyJPerKg(
   baseFlatSpeedMps: number,
   massKg: number
 ): number {
-  const slopeCost = minettiCostJPerKgM(seg.gradePct / 100);
+  const safeGrade = Number.isFinite(seg.gradePct) ? seg.gradePct : 0;
+  const slopeCost = minettiCostJPerKgM(safeGrade / 100);
   const aero = aeroCostJPerKgM(speedMps, seg.headwindMps ?? 0, massKg);
   // Nonlinear physiological penalty above sustainable base speed (models anaerobic W' inefficiency)
   const ratio = speedMps / Math.max(0.4, baseFlatSpeedMps);
@@ -125,12 +133,26 @@ export function solveGeneticOptimalPacing(
   segments: PacingSegmentInput[],
   options: PacingSolverOptions
 ): GeneticPacingResult {
-  const valid = segments.filter((s) => Number.isFinite(s.distanceM) && s.distanceM > 0);
-  const baseSpeed = Math.max(0.5, options.baseFlatSpeedMps);
-  const massKg = Math.max(35, Math.min(180, options.bodyMassKg ?? 70));
-  const popSize = Math.max(40, Math.min(500, options.populationSize ?? 200));
-  const generations = Math.max(10, Math.min(150, options.generations ?? 65));
-  const rng = createMulberry32(options.seed ?? 42_1337);
+  const valid = segments
+    .filter((s) => Number.isFinite(s.distanceM) && s.distanceM > 0)
+    .map((s) => ({
+      ...s,
+      gradePct: Number.isFinite(s.gradePct) ? Math.max(-40, Math.min(40, s.gradePct)) : 0,
+      headwindMps: Number.isFinite(s.headwindMps) ? Math.max(-20, Math.min(20, s.headwindMps!)) : 0,
+      actualSpeedMps:
+        typeof s.actualSpeedMps === "number" && Number.isFinite(s.actualSpeedMps) && s.actualSpeedMps > 0
+          ? s.actualSpeedMps
+          : undefined,
+    }));
+  const baseSpeed = Math.max(0.5, Number.isFinite(options.baseFlatSpeedMps) ? options.baseFlatSpeedMps : 2.5);
+  const rawMass = Number.isFinite(options.bodyMassKg) ? (options.bodyMassKg as number) : 70;
+  const massKg = Math.max(35, Math.min(180, rawMass));
+  const rawPop = Number.isFinite(options.populationSize) ? Math.floor(options.populationSize as number) : 200;
+  const popSize = Math.max(40, Math.min(500, rawPop));
+  const rawGen = Number.isFinite(options.generations) ? Math.floor(options.generations as number) : 65;
+  const generations = Math.max(10, Math.min(150, rawGen));
+  const seed = Number.isFinite(options.seed) ? (options.seed as number) : 42_1337;
+  const rng = createMulberry32(seed);
 
   if (valid.length === 0) {
     return {
@@ -342,38 +364,42 @@ export function buildPacingSegmentsFromTrack(
   points: Array<{ distanceM: number; altitudeM: number | null; elapsedSec: number }>,
   segmentLengthM = 250
 ): PacingSegmentInput[] {
-  if (points.length < 2) return [];
-  const totalDist = points[points.length - 1].distanceM;
-  if (totalDist < 100) return [];
+  const clean = points
+    .filter((p) => Number.isFinite(p.distanceM) && Number.isFinite(p.elapsedSec))
+    .sort((a, b) => a.distanceM - b.distanceM);
+  if (clean.length < 2) return [];
+  const totalDist = clean[clean.length - 1].distanceM - clean[0].distanceM;
+  if (!Number.isFinite(totalDist) || totalDist < 100) return [];
+  const startDist = clean[0].distanceM;
 
-  const targetLen = Math.max(100, Math.min(1000, segmentLengthM));
+  const safeSegLen = Number.isFinite(segmentLengthM) ? segmentLengthM : 250;
+  const targetLen = Math.max(100, Math.min(1000, safeSegLen));
   const count = Math.max(2, Math.min(40, Math.ceil(totalDist / targetLen)));
   const step = totalDist / count;
 
   const sampleAt = (distM: number) => {
     let lo = 0;
-    let hi = points.length - 1;
+    let hi = clean.length - 1;
     while (hi - lo > 1) {
       const mid = (lo + hi) >> 1;
-      if (points[mid].distanceM <= distM) lo = mid;
+      if (clean[mid].distanceM <= distM) lo = mid;
       else hi = mid;
     }
-    const a = points[lo];
-    const b = points[hi];
+    const a = clean[lo];
+    const b = clean[hi];
     const span = Math.max(1e-6, b.distanceM - a.distanceM);
     const t = Math.max(0, Math.min(1, (distM - a.distanceM) / span));
-    const alt =
-      a.altitudeM !== null && b.altitudeM !== null
-        ? a.altitudeM + (b.altitudeM - a.altitudeM) * t
-        : a.altitudeM ?? b.altitudeM ?? 0;
+    const aAlt = a.altitudeM !== null && Number.isFinite(a.altitudeM) ? a.altitudeM : null;
+    const bAlt = b.altitudeM !== null && Number.isFinite(b.altitudeM) ? b.altitudeM : null;
+    const alt = aAlt !== null && bAlt !== null ? aAlt + (bAlt - aAlt) * t : aAlt ?? bAlt ?? 0;
     const elapsed = a.elapsedSec + (b.elapsedSec - a.elapsedSec) * t;
     return { alt, elapsed };
   };
 
   const segments: PacingSegmentInput[] = [];
   for (let i = 0; i < count; i++) {
-    const d0 = i * step;
-    const d1 = Math.min(totalDist, (i + 1) * step);
+    const d0 = startDist + i * step;
+    const d1 = Math.min(startDist + totalDist, startDist + (i + 1) * step);
     const len = d1 - d0;
     if (len < 20) continue;
     const s0 = sampleAt(d0);
@@ -383,9 +409,9 @@ export function buildPacingSegmentsFromTrack(
     segments.push({
       index: i + 1,
       distanceM: Number(len.toFixed(1)),
-      gradePct: Number(Math.max(-20, Math.min(20, rawGrade)).toFixed(2)),
+      gradePct: Number(Math.max(-20, Math.min(20, Number.isFinite(rawGrade) ? rawGrade : 0)).toFixed(2)),
       headwindMps: 0,
-      actualSpeedMps: dt > 0.5 ? Number((len / dt).toFixed(3)) : undefined,
+      actualSpeedMps: dt > 0.5 && Number.isFinite(dt) ? Number((len / dt).toFixed(3)) : undefined,
     });
   }
   return segments;

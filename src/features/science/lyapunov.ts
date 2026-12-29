@@ -63,7 +63,8 @@ export function computeLyapunovExponent(
 ): LyapunovResult {
   const source = options.source ?? "calculated_from_gps_proxy";
   const cleaned = rawSeries.filter((v) => Number.isFinite(v));
-  const m = Math.max(2, Math.min(6, options.embeddingDim ?? 3));
+  const rawDim = Number.isFinite(options.embeddingDim) ? Math.floor(options.embeddingDim as number) : 3;
+  const m = Math.max(2, Math.min(6, rawDim));
 
   if (cleaned.length < 36) {
     return {
@@ -97,7 +98,8 @@ export function computeLyapunovExponent(
 
   const tau = estimateDelayLag(x);
   const vecCount = x.length - (m - 1) * tau;
-  const trackSteps = Math.max(5, Math.min(18, options.maxTrackSteps ?? 10));
+  const rawTrack = Number.isFinite(options.maxTrackSteps) ? Math.floor(options.maxTrackSteps as number) : 10;
+  const trackSteps = Math.max(5, Math.min(18, rawTrack));
   const usableVecs = vecCount - trackSteps;
 
   if (usableVecs < 16) {
@@ -174,7 +176,20 @@ export function computeLyapunovExponent(
   // Ordinary least-squares slope of mean log divergence over initial linear expansion region
   const fitCount = Math.min(divergenceCurve.length, Math.max(4, Math.floor(trackSteps * 0.7)));
   const fitPts = divergenceCurve.slice(0, fitCount);
-  const dt = 1 / Math.max(0.05, options.sampleRateHz ?? 1);
+  if (fitPts.length < 2) {
+    return {
+      lambdaMax: null,
+      status: "INSUFFICIENT_DATA",
+      source,
+      embeddingDim: m,
+      delayLag: tau,
+      sampleCount: cleaned.length,
+      divergenceCurve,
+      note: "Insufficient non-zero trajectory divergence samples to estimate λ_max.",
+    };
+  }
+  const safeRate = Number.isFinite(options.sampleRateHz) ? (options.sampleRateHz as number) : 1;
+  const dt = 1 / Math.max(0.05, safeRate);
   const xs = fitPts.map((p) => p.step * dt);
   const ys = fitPts.map((p) => p.meanLogDiv);
 
@@ -193,8 +208,13 @@ export function computeLyapunovExponent(
   let status: StabilityStatus = "STABLE";
   let note = "Dynamic gait/pace trajectory sits inside a stable periodic band.";
 
-  if (options.baselineMedian !== undefined && options.baselineMedian !== null) {
-    const spread = Math.max(0.05, options.baselineIqr ?? 0.12);
+  if (
+    options.baselineMedian !== undefined &&
+    options.baselineMedian !== null &&
+    Number.isFinite(options.baselineMedian)
+  ) {
+    const rawIqr = Number.isFinite(options.baselineIqr) ? (options.baselineIqr as number) : 0.12;
+    const spread = Math.max(0.05, rawIqr);
     const z = (lambdaMax - options.baselineMedian) / spread;
     if (z > 1.8) {
       status = "ELEVATED_INSTABILITY";

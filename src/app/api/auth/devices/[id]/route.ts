@@ -1,8 +1,11 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { checkRateLimit } from "@/lib/security/rate-limit";
 import {
+  constantTimeEqualHex,
   hashDeviceToken,
   revokeTrustedDevice,
 } from "@/lib/security/trusted-device";
+import { isSameOriginRequest } from "@/lib/security/webauthn";
 import {
   getSessionStartDeleteCookieOptions,
   getTrustedDeviceDeleteCookieOptions,
@@ -22,9 +25,18 @@ export async function DELETE(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json({ error: "Cross-origin request blocked." }, { status: 403 });
+  }
+
   const { user, supabase } = await getAuthenticatedUser();
   if (!user || !supabase) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+  }
+
+  const limit = await checkRateLimit(`device_revoke:${user.id}`, 15, 15 * 60);
+  if (!limit.allowed) {
+    return NextResponse.json({ error: "Too many requests. Please wait." }, { status: 429 });
   }
 
   const { id } = await context.params;
@@ -49,7 +61,7 @@ export async function DELETE(
       .eq("id", id)
       .eq("user_id", user.id)
       .maybeSingle();
-    if (row && String(row.token_hash) === hashDeviceToken(currentToken)) {
+    if (row && constantTimeEqualHex(String(row.token_hash), hashDeviceToken(currentToken))) {
       isCurrent = true;
     }
   }

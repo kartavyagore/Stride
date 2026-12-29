@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { checkRateLimit } from "@/lib/security/rate-limit";
 import { getAuthenticatedUser } from "@/lib/supabase/server";
 
 const followBodySchema = z.object({
@@ -10,6 +11,11 @@ export async function POST(request: Request) {
   const { user, supabase } = await getAuthenticatedUser();
   if (!user || !supabase) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+  }
+
+  const limit = await checkRateLimit(`social_follow:${user.id}`, 30, 60);
+  if (!limit.allowed) {
+    return NextResponse.json({ error: "Rate limit exceeded." }, { status: 429 });
   }
 
   const json = await request.json().catch(() => null);

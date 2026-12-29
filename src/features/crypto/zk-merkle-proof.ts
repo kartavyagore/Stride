@@ -168,7 +168,12 @@ export async function generateZkWorkoutProof(params: {
   for (let i = 0; i < safeSegments.length; i++) {
     const seg = safeSegments[i];
     const salt = randomSaltHex(16);
-    const payload = `leaf:${claimsHash}:${seg.seq}:${seg.timeBucketSec}:${seg.distDeltaM.toFixed(1)}:${seg.elevDeltaM.toFixed(1)}:${seg.speedMps.toFixed(2)}:${salt}`;
+    const seq = Number.isFinite(seg.seq) ? seg.seq : i;
+    const bucket = Number.isFinite(seg.timeBucketSec) ? seg.timeBucketSec : 0;
+    const distDelta = Number.isFinite(seg.distDeltaM) ? seg.distDeltaM : 0;
+    const elevDelta = Number.isFinite(seg.elevDeltaM) ? seg.elevDeltaM : 0;
+    const spd = Number.isFinite(seg.speedMps) ? seg.speedMps : 0;
+    const payload = `leaf:${claimsHash}:${seq}:${bucket}:${distDelta.toFixed(1)}:${elevDelta.toFixed(1)}:${spd.toFixed(2)}:${salt}`;
     leafHashes.push(await sha256Hex(payload));
   }
 
@@ -198,8 +203,10 @@ export async function generateZkWorkoutProof(params: {
   };
 }
 
+const HEX64_RE = /^[0-9a-f]{64}$/i;
+
 /**
- * Independently verifies a ZkWorkoutProof's claims hash and every included Merkle branch.
+ * Independently verifies a ZkWorkoutProof's claims hash, tree depth, and every included Merkle branch.
  */
 export async function verifyZkWorkoutProof(
   proof: ZkWorkoutProof
@@ -209,6 +216,15 @@ export async function verifyZkWorkoutProof(
   }
   if (!proof.merkleRoot || !proof.claimsHash || !proof.claims) {
     return { valid: false, checkedLeaves: 0, reason: "Missing required proof fields." };
+  }
+  if (proof.claims.version !== 1) {
+    return { valid: false, checkedLeaves: 0, reason: "Unsupported proof claims version." };
+  }
+  if (!HEX64_RE.test(proof.merkleRoot) || !HEX64_RE.test(proof.claimsHash)) {
+    return { valid: false, checkedLeaves: 0, reason: "Malformed root or claims hash." };
+  }
+  if (!Number.isInteger(proof.leafCount) || proof.leafCount < 1) {
+    return { valid: false, checkedLeaves: 0, reason: "Invalid leafCount." };
   }
 
   const recomputedClaimsHash = await sha256Hex(`claims:${canonicalClaims(proof.claims)}`);
@@ -220,9 +236,38 @@ export async function verifyZkWorkoutProof(
     return { valid: false, checkedLeaves: 0, reason: "No Merkle inclusion proofs provided." };
   }
 
+  const expectedDepth = proof.leafCount === 1 ? 0 : Math.ceil(Math.log2(proof.leafCount));
+  const seenLeafIndices = new Set<number>();
+
   for (const branch of proof.sampleProofs) {
+    if (
+      !Number.isInteger(branch.leafIndex) ||
+      branch.leafIndex < 0 ||
+      branch.leafIndex >= proof.leafCount
+    ) {
+      return { valid: false, checkedLeaves: 0, reason: "Leaf index out of range." };
+    }
+    if (seenLeafIndices.has(branch.leafIndex)) {
+      return { valid: false, checkedLeaves: 0, reason: `Duplicate inclusion proof for leaf #${branch.leafIndex}.` };
+    }
+    seenLeafIndices.add(branch.leafIndex);
+
+    if (!HEX64_RE.test(branch.leafHash) || !Array.isArray(branch.siblings)) {
+      return { valid: false, checkedLeaves: 0, reason: `Malformed inclusion proof at leaf #${branch.leafIndex}.` };
+    }
+    if (branch.siblings.length !== expectedDepth) {
+      return {
+        valid: false,
+        checkedLeaves: 0,
+        reason: `Invalid Merkle depth at leaf #${branch.leafIndex} (expected ${expectedDepth}, got ${branch.siblings.length}).`,
+      };
+    }
+
     let acc = branch.leafHash;
     for (const sib of branch.siblings) {
+      if (!HEX64_RE.test(sib.hash) || (sib.position !== "left" && sib.position !== "right")) {
+        return { valid: false, checkedLeaves: 0, reason: `Malformed sibling hash at leaf #${branch.leafIndex}.` };
+      }
       acc =
         sib.position === "left"
           ? await sha256Hex(`node:${sib.hash}:${acc}`)

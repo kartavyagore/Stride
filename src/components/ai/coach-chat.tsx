@@ -6,7 +6,11 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { AlertCircle, Bot, Loader2, MessageSquarePlus, Send, Sparkles, User } from "lucide-react";
 import { toast } from "sonner";
-import { CoachMarkdown, CoachToolCard } from "@/components/ai/coach-tool-cards";
+import {
+  CoachMarkdown,
+  CoachToolCard,
+  isSafeInternalPath,
+} from "@/components/ai/coach-tool-cards";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -31,18 +35,24 @@ export function CoachChat({
 }) {
   const router = useRouter();
   const executedActionIdsRef = React.useRef<Set<string>>(new Set());
+  const threadLoadSeqRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
   const [input, setInput] = React.useState("");
   const [conversationId, setConversationId] = React.useState<string | null>(null);
   const [threads, setThreads] = React.useState<Array<{ id: string; title: string; updated_at: string }>>([]);
   const endRef = React.useRef<HTMLDivElement | null>(null);
 
   React.useEffect(() => {
+    mountedRef.current = true;
     fetch("/api/ai/conversations")
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data?.conversations) setThreads(data.conversations);
+        if (mountedRef.current && data?.conversations) setThreads(data.conversations);
       })
       .catch(() => {});
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
   const transport = React.useMemo(
@@ -75,7 +85,7 @@ export function CoachChat({
         if (executedActionIdsRef.current.has(key)) continue;
         const clientAction = (tp.output as { clientAction?: { targetPath?: string } } | undefined)
           ?.clientAction;
-        if (clientAction?.targetPath && clientAction.targetPath.startsWith("/")) {
+        if (isSafeInternalPath(clientAction?.targetPath)) {
           executedActionIdsRef.current.add(key);
           router.push(clientAction.targetPath);
         }
@@ -109,6 +119,7 @@ export function CoachChat({
   };
 
   const handleSelectThread = async (id: string) => {
+    const seq = ++threadLoadSeqRef.current;
     try {
       stop();
       clearError?.();
@@ -118,21 +129,36 @@ export function CoachChat({
         return;
       }
       const data = await res.json();
+      if (!mountedRef.current || seq !== threadLoadSeqRef.current) return;
       setConversationId(id);
       if (Array.isArray(data.messages)) {
-        setMessages(
-          data.messages.map((m: { id: string; role: "user" | "assistant"; content: string; parts?: unknown[] }) => ({
+        const mapped = data.messages.map(
+          (m: { id: string; role: "user" | "assistant"; content: string; parts?: unknown[] }) => ({
             id: m.id,
             role: m.role,
             parts:
               Array.isArray(m.parts) && m.parts.length > 0
                 ? m.parts
                 : [{ type: "text", text: m.content }],
-          }))
+          })
         );
+        // Mark historical `dispatchUiAction` tool calls as already executed so opening
+        // a saved thread never auto-navigates away from chat history.
+        for (const msg of mapped) {
+          if (msg.role !== "assistant") continue;
+          for (const part of msg.parts) {
+            if (part?.type !== "tool-dispatchUiAction") continue;
+            const tp = part as { toolCallId?: string; output?: unknown };
+            const key = tp.toolCallId ?? JSON.stringify(tp.output);
+            if (key) executedActionIdsRef.current.add(key);
+          }
+        }
+        setMessages(mapped);
       }
     } catch {
-      toast.error("Network error while loading conversation thread.");
+      if (mountedRef.current && seq === threadLoadSeqRef.current) {
+        toast.error("Network error while loading conversation thread.");
+      }
     }
   };
 
@@ -144,7 +170,12 @@ export function CoachChat({
     const trimmed = text.trim();
     if (!trimmed || isBusy || !aiConfigured) return;
     setInput("");
-    await sendMessage({ text: trimmed });
+    clearError?.();
+    try {
+      await sendMessage({ text: trimmed });
+    } catch {
+      toast.error("Failed to send message to AI Coach.");
+    }
   };
 
   return (

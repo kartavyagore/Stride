@@ -161,15 +161,25 @@ export function ActivityDetailView({
   const [flyoverOpen, setFlyoverOpen] = React.useState(false);
   const [sdfOpen, setSdfOpen] = React.useState(false);
   const [pitWallOpen, setPitWallOpen] = React.useState(false);
+  const handledOpenParamRef = React.useRef<string | null>(null);
+
+  const openOverlay = React.useCallback((overlay: "pitwall" | "sdf" | "flyover" | null) => {
+    setPitWallOpen(overlay === "pitwall");
+    setSdfOpen(overlay === "sdf");
+    setFlyoverOpen(overlay === "flyover");
+  }, []);
 
   // Support Mission Control AI Agent deep-links (?open=pitwall|sdf|flyover)
   React.useEffect(() => {
     if (typeof window === "undefined") return;
     const mode = new URLSearchParams(window.location.search).get("open");
-    if (mode === "pitwall") setPitWallOpen(true);
-    else if (mode === "sdf" || mode === "obsidian") setSdfOpen(true);
-    else if (mode === "flyover" || mode === "3d") setFlyoverOpen(true);
-  }, []);
+    const key = `${activity.id}:${mode ?? ""}`;
+    if (!mode || handledOpenParamRef.current === key) return;
+    handledOpenParamRef.current = key;
+    if (mode === "pitwall") openOverlay("pitwall");
+    else if (mode === "sdf" || mode === "obsidian") openOverlay("sdf");
+    else if (mode === "flyover" || mode === "3d") openOverlay("flyover");
+  }, [activity.id, openOverlay]);
   const [journalPhotos, setJournalPhotos] = React.useState<JournalPhotoPin[]>(
     activity.aiDebrief?.journalPhotos ?? []
   );
@@ -248,6 +258,8 @@ export function ActivityDetailView({
       setDebrief(data.debrief);
       setGapPace(data.gradeAdjustedPaceSecPerKm);
       toast.success("Weather, GAP & coaching debrief updated!");
+    } catch {
+      toast.error("Network error while refreshing debrief.");
     } finally {
       setRefreshingDebrief(false);
     }
@@ -617,14 +629,14 @@ export function ActivityDetailView({
 
       {/* Interactive Map + Route Replay Scrubber */}
       <Card className="overflow-hidden border-border-strong">
-        <CardHeader className="flex flex-row items-center justify-between border-b border-border py-3">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 border-b border-border py-3">
           <CardTitle className="font-display text-xl uppercase">Route &amp; Replay</CardTitle>
           {coords.length >= 2 && (
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 size="sm"
                 variant="secondary"
-                onClick={() => setPitWallOpen(true)}
+                onClick={() => openOverlay("pitwall")}
               >
                 <Activity className="h-3.5 w-3.5 text-accent" />
                 Pit-Wall
@@ -632,7 +644,7 @@ export function ActivityDetailView({
               <Button
                 size="sm"
                 variant="secondary"
-                onClick={() => setSdfOpen(true)}
+                onClick={() => openOverlay("sdf")}
               >
                 <Sparkles className="h-3.5 w-3.5 text-primary" />
                 Obsidian
@@ -640,7 +652,7 @@ export function ActivityDetailView({
               <Button
                 size="sm"
                 variant="default"
-                onClick={() => setFlyoverOpen(true)}
+                onClick={() => openOverlay("flyover")}
               >
                 <Box className="h-3.5 w-3.5" />
                 3D Flyover
@@ -1135,15 +1147,9 @@ export function ActivityDetailView({
           activity={activity}
           unit={unit}
           open={pitWallOpen}
-          onClose={() => setPitWallOpen(false)}
-          onOpenFlyover={() => {
-            setPitWallOpen(false);
-            setFlyoverOpen(true);
-          }}
-          onOpenSdf={() => {
-            setPitWallOpen(false);
-            setSdfOpen(true);
-          }}
+          onClose={() => openOverlay(null)}
+          onOpenFlyover={() => openOverlay("flyover")}
+          onOpenSdf={() => openOverlay("sdf")}
         />
       )}
 

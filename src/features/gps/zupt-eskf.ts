@@ -90,15 +90,21 @@ export class ZuptEskfTracker {
 
   /** Re-anchor filter whenever real GNSS lock is healthy (< 20 m accuracy). */
   resetToGps(lat: number, lng: number, speedMps = 0, headingDeg = 0): void {
-    this.anchorLat = lat;
-    this.anchorLng = lng;
+    const safeLat = Number.isFinite(lat) ? Math.max(-90, Math.min(90, lat)) : 0;
+    const safeLng = Number.isFinite(lng) ? lng : 0;
+    const safeSpeed = Number.isFinite(speedMps) && speedMps >= 0 ? speedMps : 0;
+    const safeHeading = Number.isFinite(headingDeg) ? headingDeg : 0;
+    this.anchorLat = safeLat;
+    this.anchorLng = safeLng;
     this.px = 0;
     this.py = 0;
-    this.headingRad = (headingDeg * Math.PI) / 180;
-    this.vx = speedMps * Math.sin(this.headingRad);
-    this.vy = speedMps * Math.cos(this.headingRad);
+    this.headingRad = (safeHeading * Math.PI) / 180;
+    this.vx = safeSpeed * Math.sin(this.headingRad);
+    this.vy = safeSpeed * Math.cos(this.headingRad);
     this.q = { w: 1, x: 0, y: 0, z: 0 };
     this.velVar = 0.04;
+    this.accMagWin = [];
+    this.gyroNormWin = [];
     this.lastTsMs = null;
     this.initialized = true;
   }
@@ -117,6 +123,7 @@ export class ZuptEskfTracker {
   processImu(sample: ImuSample): ZuptOutputPoint | null {
     if (!this.initialized) return null;
     if (
+      !Number.isFinite(sample.timestampMs) ||
       !Number.isFinite(sample.ax) ||
       !Number.isFinite(sample.ay) ||
       !Number.isFinite(sample.az) ||
@@ -124,6 +131,10 @@ export class ZuptEskfTracker {
       !Number.isFinite(sample.gy) ||
       !Number.isFinite(sample.gz)
     ) {
+      return null;
+    }
+
+    if (this.lastTsMs !== null && sample.timestampMs <= this.lastTsMs) {
       return null;
     }
 
@@ -146,7 +157,8 @@ export class ZuptEskfTracker {
     this.q = normalizeQuat(multiplyQuat(this.q, dq));
 
     // Track planar heading gently from yaw rate
-    this.headingRad = (this.headingRad - wz + Math.PI * 2) % (Math.PI * 2);
+    const twoPi = Math.PI * 2;
+    this.headingRad = (((this.headingRad - wz) % twoPi) + twoPi) % twoPi;
 
     // 2. Rotate body acceleration to world frame and strip gravity
     const [awx, awy, awz] = rotateVecByQuat(this.q, sample.ax, sample.ay, sample.az);

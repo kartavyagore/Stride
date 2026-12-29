@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { checkRateLimit } from "@/lib/security/rate-limit";
 import { getAuthenticatedUser } from "@/lib/supabase/server";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -32,6 +33,11 @@ export async function POST(request: Request) {
   const { user, supabase } = await getAuthenticatedUser();
   if (!user || !supabase) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+  }
+
+  const limit = await checkRateLimit(`safety_contact:${user.id}`, 20, 60);
+  if (!limit.allowed) {
+    return NextResponse.json({ error: "Rate limit exceeded." }, { status: 429 });
   }
 
   const json = await request.json().catch(() => null);

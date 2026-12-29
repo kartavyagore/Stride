@@ -1,9 +1,23 @@
+import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { sendWeeklySummaryEmail } from "@/lib/email/resend";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { formatDuration } from "@/utils/format";
 
 export const maxDuration = 60;
+
+function timingSafeBearerEqual(authHeader: string | null, secret: string): boolean {
+  if (!authHeader) return false;
+  const expectedHash = crypto
+    .createHash("sha256")
+    .update(`Bearer ${secret}`, "utf8")
+    .digest();
+  const actualHash = crypto
+    .createHash("sha256")
+    .update(authHeader, "utf8")
+    .digest();
+  return crypto.timingSafeEqual(expectedHash, actualHash);
+}
 
 /**
  * Vercel Cron endpoint — runs weekly (Mondays 08:00 UTC) configured in vercel.json.
@@ -13,8 +27,8 @@ export async function GET(request: Request) {
   const authHeader = request.headers.get("authorization");
   const secret = process.env.CRON_SECRET?.trim();
 
-  // Fail-closed: refuse to run if CRON_SECRET is missing or mismatched
-  if (!secret || authHeader !== `Bearer ${secret}`) {
+  // Fail-closed + timing-safe compare
+  if (!secret || !timingSafeBearerEqual(authHeader, secret)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 

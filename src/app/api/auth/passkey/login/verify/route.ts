@@ -8,8 +8,10 @@ import { checkRateLimit } from "@/lib/security/rate-limit";
 import {
   applySessionCookies,
   consumeWebAuthnChallenge,
+  getTrustedClientIp,
   getUserEmailById,
   getWebAuthnRpConfig,
+  isSameOriginRequest,
   mintOwnerSessionCookies,
 } from "@/lib/security/webauthn";
 import { isRequestHttps } from "@/lib/supabase/cookie-options";
@@ -17,21 +19,23 @@ import { createSupabaseAdminClient } from "@/lib/supabase/server";
 
 const CHALLENGE_COOKIE = "stride_webauthn_auth_challenge";
 
-function getClientIp(request: NextRequest): string {
-  const vercelIp = request.headers.get("x-vercel-forwarded-for");
-  if (vercelIp) return vercelIp.split(",")[0]?.trim() || "unknown";
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
-  const fwd = request.headers.get("x-forwarded-for");
-  if (fwd) {
-    const parts = fwd.split(",").map((p) => p.trim()).filter(Boolean);
-    return parts[parts.length - 1] || "unknown";
-  }
-  return "unknown";
+function clearChallengeCookie(res: NextResponse, request: NextRequest) {
+  res.cookies.set(CHALLENGE_COOKIE, "", {
+    path: "/",
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isRequestHttps(request),
+    maxAge: 0,
+    expires: new Date(0),
+  });
 }
 
 export async function POST(request: NextRequest) {
-  const ip = getClientIp(request);
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json({ error: "Cross-origin request blocked." }, { status: 403 });
+  }
+
+  const ip = getTrustedClientIp(request);
   const limit = await checkRateLimit(`webauthn_auth_ver:${ip}`, 10, 15 * 60);
   if (!limit.allowed) {
     return NextResponse.json(
@@ -57,7 +61,12 @@ export async function POST(request: NextRequest) {
   }
 
   const responsePayload = (await request.json().catch(() => null)) as AuthenticationResponseJSON | null;
-  if (!responsePayload || typeof responsePayload.id !== "string") {
+  if (
+    !responsePayload ||
+    typeof responsePayload.id !== "string" ||
+    responsePayload.id.length === 0 ||
+    responsePayload.id.length > 1024
+  ) {
     return NextResponse.json({ error: "Invalid passkey assertion." }, { status: 400 });
   }
 
@@ -68,10 +77,12 @@ export async function POST(request: NextRequest) {
   });
 
   if (!consumed) {
-    return NextResponse.json(
+    const res = NextResponse.json(
       { error: "Challenge expired or already used. Tap Fingerprint again." },
       { status: 400 }
     );
+    clearChallengeCookie(res, request);
+    return res;
   }
 
   const { data: passkey, error: findError } = await admin
@@ -81,13 +92,16 @@ export async function POST(request: NextRequest) {
     .maybeSingle();
 
   if (findError || !passkey) {
-    return NextResponse.json(
+    const res = NextResponse.json(
       { error: "Recognized passkey not found. Use backup passcode." },
       { status: 401 }
     );
+    clearChallengeCookie(res, request);
+    return res;
   }
 
   const { rpID, origin } = getWebAuthnRpConfig(request);
+  const oldCounter = Number(passkey.counter ?? 0);
   let verification;
   try {
     verification = await verifyAuthenticationResponse({
@@ -99,45 +113,67 @@ export async function POST(request: NextRequest) {
       credential: {
         id: String(passkey.credential_id),
         publicKey: new Uint8Array(Buffer.from(String(passkey.public_key), "base64url")),
-        counter: Number(passkey.counter ?? 0),
+        counter: oldCounter,
         transports: Array.isArray(passkey.transports)
           ? (passkey.transports as AuthenticatorTransport[])
           : undefined,
       },
     });
   } catch (err) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Passkey verification failed." },
+    console.error("[passkey/login/verify] verification error:", err);
+    const res = NextResponse.json(
+      { error: "Passkey verification failed. Use backup passcode." },
       { status: 401 }
     );
+    clearChallengeCookie(res, request);
+    return res;
   }
 
   if (!verification.verified) {
-    return NextResponse.json({ error: "Passkey verification failed." }, { status: 401 });
+    const res = NextResponse.json({ error: "Passkey verification failed." }, { status: 401 });
+    clearChallengeCookie(res, request);
+    return res;
   }
 
   const userId = String(passkey.user_id);
-  const ownerEmail =
-    (await getUserEmailById(admin, userId)) || process.env.STRIDE_OWNER_EMAIL?.trim();
+  // Strictly resolve the passkey owner's email — never fall back to STRIDE_OWNER_EMAIL
+  const ownerEmail = await getUserEmailById(admin, userId);
   if (!ownerEmail) {
-    return NextResponse.json(
+    const res = NextResponse.json(
       { error: "Unable to resolve account email for session." },
-      { status: 500 }
+      { status: 401 }
     );
+    clearChallengeCookie(res, request);
+    return res;
   }
 
-  // Update signature counter & last_used_at to prevent cloned-authenticator replays
-  await admin
+  // Atomic optimistic signature counter update to block concurrent replay attacks
+  const { data: counterUpdated, error: counterErr } = await admin
     .from("passkeys")
     .update({
       counter: verification.authenticationInfo.newCounter,
       last_used_at: new Date().toISOString(),
     })
-    .eq("id", passkey.id);
+    .eq("id", passkey.id)
+    .eq("counter", oldCounter)
+    .select("id")
+    .maybeSingle();
+
+  if (counterErr || !counterUpdated) {
+    console.error("[passkey/login/verify] counter update failed:", counterErr?.message ?? "conflict");
+    const res = NextResponse.json(
+      { error: "Passkey replay detected or update failed. Please try again." },
+      { status: 401 }
+    );
+    clearChallengeCookie(res, request);
+    return res;
+  }
 
   const minted = await mintOwnerSessionCookies(request, admin, ownerEmail);
   if ("error" in minted) {
-    return NextResponse.json({ error: minted.error }, { status: minted.status });
+    const res = NextResponse.json({ error: minted.error }, { status: minted.status });
+    clearChallengeCookie(res, request);
+    return res;
   }
 
   const res = NextResponse.json(
@@ -152,13 +188,6 @@ export async function POST(request: NextRequest) {
     userId,
     issueNewTrustedDevice: true,
   });
-  res.cookies.set(CHALLENGE_COOKIE, "", {
-    path: "/",
-    httpOnly: true,
-    sameSite: "lax",
-    secure: isRequestHttps(request),
-    maxAge: 0,
-    expires: new Date(0),
-  });
+  clearChallengeCookie(res, request);
   return res;
 }

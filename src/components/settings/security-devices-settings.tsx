@@ -58,6 +58,14 @@ export function SecurityDevicesSettings({ userId }: { userId: string }) {
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const [revokingAll, setRevokingAll] = React.useState(false);
 
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadData = React.useCallback(async () => {
     setLoading(true);
     try {
@@ -65,18 +73,19 @@ export function SecurityDevicesSettings({ userId }: { userId: string }) {
         fetch("/api/auth/passkey", { cache: "no-store" }),
         fetch("/api/auth/devices", { cache: "no-store" }),
       ]);
+      if (!mountedRef.current) return;
       if (pkRes.ok) {
-        const data = (await pkRes.json()) as { passkeys?: PasskeySummary[] };
-        setPasskeys(data.passkeys ?? []);
+        const data = (await pkRes.json().catch(() => ({}))) as { passkeys?: PasskeySummary[] };
+        if (mountedRef.current) setPasskeys(data.passkeys ?? []);
       }
       if (devRes.ok) {
-        const data = (await devRes.json()) as { devices?: TrustedDeviceSummary[] };
-        setDevices(data.devices ?? []);
+        const data = (await devRes.json().catch(() => ({}))) as { devices?: TrustedDeviceSummary[] };
+        if (mountedRef.current) setDevices(data.devices ?? []);
       }
     } catch {
       // keep existing state cleanly
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   }, []);
 
@@ -99,7 +108,7 @@ export function SecurityDevicesSettings({ userId }: { userId: string }) {
       const optRes = await fetch("/api/auth/passkey/register/options", {
         method: "POST",
       });
-      const options = await optRes.json();
+      const options = await optRes.json().catch(() => ({}));
       if (!optRes.ok) {
         toast.error(options.error || "Could not start passkey setup.");
         return;
@@ -115,7 +124,7 @@ export function SecurityDevicesSettings({ userId }: { userId: string }) {
           label: newLabel.trim() || undefined,
         }),
       });
-      const verified = await verifyRes.json();
+      const verified = await verifyRes.json().catch(() => ({}));
       if (!verifyRes.ok || !verified.ok) {
         toast.error(verified.error || "Could not verify passkey.");
         return;
@@ -148,6 +157,8 @@ export function SecurityDevicesSettings({ userId }: { userId: string }) {
       }
       setPasskeys((prev) => prev.filter((p) => p.id !== id));
       toast.info("Passkey removed.");
+    } catch {
+      toast.error("Network error while removing passkey.");
     } finally {
       setBusyId(null);
     }
@@ -178,6 +189,8 @@ export function SecurityDevicesSettings({ userId }: { userId: string }) {
       }
       setDevices((prev) => prev.filter((d) => d.id !== id));
       toast.success("Device revoked.");
+    } catch {
+      toast.error("Network error while revoking device.");
     } finally {
       setBusyId(null);
     }

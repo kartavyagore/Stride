@@ -8,7 +8,10 @@ export async function GET() {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
   }
 
-  const [{ data: checkins }, { data: healthMetrics }] = await Promise.all([
+  const [
+    { data: checkins, error: checkinsErr },
+    { data: healthMetrics, error: healthErr },
+  ] = await Promise.all([
     supabase
       .from("readiness_checkins")
       .select("*")
@@ -22,6 +25,13 @@ export async function GET() {
       .order("metric_date", { ascending: false })
       .limit(30),
   ]);
+
+  if (checkinsErr || healthErr) {
+    return NextResponse.json(
+      { error: checkinsErr?.message || healthErr?.message || "Failed to load readiness data." },
+      { status: 500 }
+    );
+  }
 
   return NextResponse.json({
     checkins: checkins ?? [],

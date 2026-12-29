@@ -7,6 +7,8 @@ import {
 } from "@/lib/security/server-passcode";
 import {
   applySessionCookies,
+  getTrustedClientIp,
+  isSameOriginRequest,
   mintOwnerSessionCookies,
 } from "@/lib/security/webauthn";
 import { getTrustedDeviceDays } from "@/lib/supabase/cookie-options";
@@ -17,25 +19,6 @@ const MAX_IP_ATTEMPTS_PER_WINDOW = 5;
 const MAX_GLOBAL_ATTEMPTS_PER_WINDOW = 15;
 const MAX_MALFORMED_IP_PER_WINDOW = 20;
 const WINDOW_SECONDS = 15 * 60; // 15 minutes
-
-function getClientIp(request: NextRequest): string {
-  // Prefer platform-set headers before generic x-forwarded-for
-  const vercelIp = request.headers.get("x-vercel-forwarded-for");
-  if (vercelIp) {
-    return vercelIp.split(",")[0]?.trim() || "unknown";
-  }
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) {
-    return realIp;
-  }
-  const fwd = request.headers.get("x-forwarded-for");
-  if (fwd) {
-    // Use rightmost entry appended by the nearest trusted reverse proxy
-    const parts = fwd.split(",").map((p) => p.trim()).filter(Boolean);
-    return parts[parts.length - 1] || "unknown";
-  }
-  return "unknown";
-}
 
 /**
  * Returns minimal non-secret passcode configuration metadata so the login keypad
@@ -69,6 +52,10 @@ export async function GET() {
  * - Mints a genuine Supabase Auth JWT session so all RLS policies remain enforced.
  */
 export async function POST(request: NextRequest) {
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json({ error: "Cross-origin request blocked." }, { status: 403 });
+  }
+
   if (!isSupabaseConfigured()) {
     return NextResponse.json(
       { error: "Authentication service is not configured." },
@@ -84,7 +71,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const ip = getClientIp(request);
+  const ip = getTrustedClientIp(request);
 
   // Validate JSON + schema BEFORE touching the global lockout bucket so malformed
   // anonymous requests cannot permanently lock out the owner.
@@ -156,15 +143,6 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: minted.error }, { status: minted.status });
   }
 
-  // Look up owner user ID so we can issue a revocable 90-day Trusted Device cookie
-  const { data: userList } = await admin.auth.admin.listUsers({
-    page: 1,
-    perPage: 1000,
-  });
-  const ownerUserId = userList?.users?.find(
-    (u) => u.email?.toLowerCase() === ownerEmail.toLowerCase()
-  )?.id;
-
   // Clear failure counters after successful authentication
   await Promise.all([
     resetRateLimit(`passcode_login:ip:${ip}`),
@@ -180,8 +158,8 @@ export async function POST(request: NextRequest) {
     response,
     cookies: minted.cookies,
     admin,
-    userId: ownerUserId,
-    issueNewTrustedDevice: Boolean(ownerUserId),
+    userId: minted.userId,
+    issueNewTrustedDevice: Boolean(minted.userId),
   });
 
   return response;

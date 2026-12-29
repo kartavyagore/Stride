@@ -29,7 +29,12 @@ export function TelemetryShieldPill({ active }: { active: boolean }) {
   }, []);
 
   React.useEffect(() => {
-    if (!active || !enabled || !nativeAvailable) return;
+    if (!active || !enabled || !nativeAvailable) {
+      setReport(null);
+      setZuptM(0);
+      prevClockBiasRef.current = null;
+      return;
+    }
     let stopGnss: (() => Promise<void>) | null = null;
     let stopImu: (() => Promise<void>) | null = null;
     let cancelled = false;
@@ -38,20 +43,37 @@ export function TelemetryShieldPill({ active }: { active: boolean }) {
     zuptRef.current.resetToGps(0, 0, 0, 0);
 
     async function start() {
-      stopGnss = await subscribeNativeGnss((epoch) => {
-        if (cancelled) return;
-        const r = scanRawGnssEpoch(epoch, prevClockBiasRef.current);
-        prevClockBiasRef.current = epoch.clockBiasNanos ?? prevClockBiasRef.current;
-        setReport(r);
-      });
-      stopImu = await subscribeNativeImu((sample) => {
-        if (cancelled) return;
-        zuptRef.current.processImu(sample);
-        imuTicks++;
-        if (imuTicks % 25 === 0) {
-          setZuptM(zuptRef.current.getStats().totalDeadReckonedM);
+      try {
+        const gnssStop = await subscribeNativeGnss((epoch) => {
+          if (cancelled) return;
+          const r = scanRawGnssEpoch(epoch, prevClockBiasRef.current);
+          prevClockBiasRef.current = epoch.clockBiasNanos ?? prevClockBiasRef.current;
+          setReport(r);
+        });
+        if (cancelled) {
+          await gnssStop();
+          return;
         }
-      }, 50);
+        stopGnss = gnssStop;
+
+        const imuStop = await subscribeNativeImu((sample) => {
+          if (cancelled) return;
+          zuptRef.current.processImu(sample);
+          imuTicks++;
+          if (imuTicks % 25 === 0) {
+            setZuptM(zuptRef.current.getStats().totalDeadReckonedM);
+          }
+        }, 50);
+        if (cancelled) {
+          await imuStop();
+          return;
+        }
+        stopImu = imuStop;
+      } catch {
+        if (!cancelled) {
+          setEnabled(false);
+        }
+      }
     }
 
     void start();

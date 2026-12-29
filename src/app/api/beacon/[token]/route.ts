@@ -1,12 +1,25 @@
 import { NextResponse } from "next/server";
+import { checkRateLimit } from "@/lib/security/rate-limit";
+import { getTrustedClientIp } from "@/lib/security/webauthn";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 
+const TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
+
 export async function GET(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ token: string }> }
 ) {
+  const ip = getTrustedClientIp(request);
+  const limit = await checkRateLimit(`beacon_view:${ip}`, 60, 60);
+  if (!limit.allowed) {
+    return NextResponse.json(
+      { error: "Too many beacon requests. Please wait a moment." },
+      { status: 429, headers: { "Retry-After": "60" } }
+    );
+  }
+
   const { token } = await context.params;
-  if (!token || token.length < 16) {
+  if (!token || !TOKEN_RE.test(token)) {
     return NextResponse.json({ error: "Invalid beacon token." }, { status: 400 });
   }
 

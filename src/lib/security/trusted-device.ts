@@ -30,6 +30,16 @@ export interface TrustedDevicePublic {
   isCurrent: boolean;
 }
 
+/** Constant-time equality for hex strings to avoid timing side-channels. */
+export function constantTimeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 /** Deterministic SHA-256 hex hash so raw device tokens are never persisted in DB. */
 export function hashDeviceToken(rawToken: string): string {
   return crypto.createHash("sha256").update(rawToken, "utf8").digest("hex");
@@ -111,16 +121,22 @@ export async function issueTrustedDevice(
   };
 }
 
+export type TrustedDeviceCheckResult =
+  | { status: "active"; device: TrustedDeviceRow }
+  | { status: "revoked" }
+  | { status: "error" };
+
 /**
- * Verifies a cookie-supplied device token against `public.trusted_devices`.
- * Returns the active row only when unrevoked and unexpired.
+ * Verifies a cookie-supplied device token against `public.trusted_devices` while
+ * distinguishing genuine revocation/expiry from transient database errors so outages
+ * do NOT falsely sign users out or wipe their 90-day cookie.
  */
-export async function verifyTrustedDevice(
+export async function verifyTrustedDeviceWithStatus(
   admin: SupabaseClient,
   rawToken: string | null | undefined
-): Promise<TrustedDeviceRow | null> {
+): Promise<TrustedDeviceCheckResult> {
   if (!rawToken || rawToken.length < 20 || rawToken.length > 200) {
-    return null;
+    return { status: "revoked" };
   }
 
   const tokenHash = hashDeviceToken(rawToken);
@@ -130,25 +146,42 @@ export async function verifyTrustedDevice(
     .eq("token_hash", tokenHash)
     .maybeSingle();
 
-  if (error || !data) {
-    return null;
+  if (error) {
+    console.error("[trusted-device] verify lookup error:", error.message);
+    return { status: "error" };
+  }
+  if (!data) {
+    return { status: "revoked" };
   }
 
   const row = data as TrustedDeviceRow;
   if (!isTrustedDeviceRowActive(row)) {
-    return null;
+    return { status: "revoked" };
   }
 
-  // Throttle last_seen_at writes so daily page views stay fast
+  // Throttle last_seen_at writes so daily page views stay fast (catch rejections cleanly)
   const lastSeenMs = Date.parse(row.last_seen_at);
   if (!Number.isFinite(lastSeenMs) || Date.now() - lastSeenMs > LAST_SEEN_THROTTLE_MS) {
     void admin
       .from("trusted_devices")
       .update({ last_seen_at: new Date().toISOString() })
-      .eq("id", row.id);
+      .eq("id", row.id)
+      .then(() => {}, () => {});
   }
 
-  return row;
+  return { status: "active", device: row };
+}
+
+/**
+ * Verifies a cookie-supplied device token against `public.trusted_devices`.
+ * Returns the active row only when unrevoked and unexpired.
+ */
+export async function verifyTrustedDevice(
+  admin: SupabaseClient,
+  rawToken: string | null | undefined
+): Promise<TrustedDeviceRow | null> {
+  const res = await verifyTrustedDeviceWithStatus(admin, rawToken);
+  return res.status === "active" ? res.device : null;
 }
 
 export async function listTrustedDevices(
@@ -178,7 +211,7 @@ export async function listTrustedDevices(
     createdAt: String(row.created_at),
     lastSeenAt: String(row.last_seen_at),
     expiresAt: String(row.expires_at),
-    isCurrent: currentHash !== null && String(row.token_hash) === currentHash,
+    isCurrent: currentHash !== null && constantTimeEqualHex(String(row.token_hash), currentHash),
   }));
 }
 

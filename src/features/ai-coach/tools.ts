@@ -10,6 +10,7 @@ import { computeFitnessScoreSeries } from "@/features/analytics/effort-score";
 import { computeFitnessFatigueSeries } from "@/features/analytics/sports-science";
 import { signConfirmedActionToken } from "@/features/ai-coach/action-signing";
 import { generateZkWorkoutProof } from "@/features/crypto/zk-merkle-proof";
+import { haversineDistanceMeters } from "@/features/gps/engine";
 import { scanKinematicIntegrity } from "@/features/gps/spoof-scanner";
 import { simulateBonkOde } from "@/features/science/bonk-ode";
 import {
@@ -23,13 +24,42 @@ import {
   listAllUserActivities,
   listPersonalRecords,
   listUserActivities,
+  recomputePersonalRecordsForSport,
 } from "@/services/activities";
+import type { SportType } from "@/types/domain";
 
 const KM_PER_MI = 1.609344;
 const M_PER_FT = 0.3048;
 
+function isSafeRelativePath(raw: string): boolean {
+  if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\")) {
+    return false;
+  }
+  if (/[\u0000-\u001f\u007f]/.test(raw)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(raw, "https://stride.local");
+    return parsed.origin === "https://stride.local";
+  } catch {
+    return false;
+  }
+}
+
+async function safeLogAiActionAudit(
+  supabase: NonNullable<Awaited<ReturnType<typeof createSupabaseServerClient>>>,
+  row: Record<string, unknown>
+) {
+  try {
+    // Gracefully skip if migration 0006 (`ai_action_audit`) has not been applied yet
+    await supabase.from("ai_action_audit").insert(row);
+  } catch {
+    // Non-fatal
+  }
+}
+
 /**
- * Builds the 11 database-grounded structured tools for STRIDE AI Coach.
+ * Builds the 24 database-grounded Mission Control structured tools for STRIDE AI Coach.
  * Every tool strictly scopes queries to the authenticated `userId`.
  */
 export function buildCoachTools(userId: string) {
@@ -465,18 +495,15 @@ export function buildCoachTools(userId: string) {
           .single();
         if (error) return { ok: false, error: error.message };
 
-        await supabase
-          .from("ai_action_audit")
-          .insert({
-            user_id: userId,
-            tool_name: "createGoal",
-            target_type: "goal",
-            target_id: data.id,
-            summary: `Created ${period} goal "${title}" (${targetValue} ${unit})`,
-            next_state: data,
-            confirmed: true,
-          })
-          .then(() => {}, () => {});
+        await safeLogAiActionAudit(supabase, {
+          user_id: userId,
+          tool_name: "createGoal",
+          target_type: "goal",
+          target_id: data.id,
+          summary: `Created ${period} goal "${title}" (${targetValue} ${unit})`,
+          next_state: data,
+          confirmed: true,
+        });
 
         return {
           ok: true,
@@ -499,10 +526,14 @@ export function buildCoachTools(userId: string) {
       execute: async ({ goalId, title, targetValue, isActive }) => {
         const supabase = await createSupabaseServerClient();
         if (!supabase) return { ok: false, error: "Database unavailable." };
-        const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+        // NOTE: public.user_goals does not have an updated_at column (see migration 0003)
+        const patch: Record<string, unknown> = {};
         if (title !== undefined) patch.title = title;
         if (targetValue !== undefined) patch.target_value = targetValue;
         if (isActive !== undefined) patch.is_active = isActive;
+        if (Object.keys(patch).length === 0) {
+          return { ok: false, error: "No goal updates specified." };
+        }
         const { data, error } = await supabase
           .from("user_goals")
           .update(patch)
@@ -537,12 +568,28 @@ export function buildCoachTools(userId: string) {
       execute: async ({ activityId, title, description, visibility, sportType, rpe }) => {
         const supabase = await createSupabaseServerClient();
         if (!supabase) return { ok: false, error: "Database unavailable." };
-        const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+        const patch: Record<string, unknown> = {};
         if (title !== undefined) patch.title = title;
         if (description !== undefined) patch.description = description;
         if (visibility !== undefined) patch.visibility = visibility;
         if (sportType !== undefined) patch.sport_type = sportType;
         if (rpe !== undefined) patch.rpe = rpe;
+        if (Object.keys(patch).length === 0) {
+          return { ok: false, error: "No activity updates specified." };
+        }
+        patch.updated_at = new Date().toISOString();
+
+        let prevSportType: SportType | null = null;
+        if (sportType !== undefined) {
+          const { data: prev } = await supabase
+            .from("activities")
+            .select("sport_type")
+            .eq("id", activityId)
+            .eq("user_id", userId)
+            .maybeSingle();
+          if (!prev) return { ok: false, error: "Activity not found." };
+          prevSportType = prev.sport_type as SportType;
+        }
 
         const { data, error } = await supabase
           .from("activities")
@@ -554,18 +601,22 @@ export function buildCoachTools(userId: string) {
         if (error) return { ok: false, error: error.message };
         if (!data) return { ok: false, error: "Activity not found." };
 
-        await supabase
-          .from("ai_action_audit")
-          .insert({
-            user_id: userId,
-            tool_name: "updateActivity",
-            target_type: "activity",
-            target_id: activityId,
-            summary: `Updated activity "${data.title}"`,
-            next_state: patch,
-            confirmed: true,
-          })
-          .then(() => {}, () => {});
+        if (prevSportType && sportType && prevSportType !== sportType) {
+          await Promise.all([
+            recomputePersonalRecordsForSport(userId, prevSportType),
+            recomputePersonalRecordsForSport(userId, sportType),
+          ]);
+        }
+
+        await safeLogAiActionAudit(supabase, {
+          user_id: userId,
+          tool_name: "updateActivity",
+          target_type: "activity",
+          target_id: activityId,
+          summary: `Updated activity "${data.title}"`,
+          next_state: patch,
+          confirmed: true,
+        });
 
         return {
           ok: true,
@@ -583,7 +634,7 @@ export function buildCoachTools(userId: string) {
       inputSchema: z.object({
         checkinDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
         sleepHours: z.number().min(0).max(24).optional(),
-        restingHeartRate: z.number().int().min(30).max(160).optional(),
+        restingHeartRate: z.number().int().min(30).max(140).optional(),
         energy: z.number().int().min(1).max(5).optional(),
         soreness: z.number().int().min(1).max(5).optional(),
         mood: z.number().int().min(1).max(5).optional(),
@@ -665,12 +716,13 @@ export function buildCoachTools(userId: string) {
       execute: async ({ activityId }) => {
         const supabase = await createSupabaseServerClient();
         if (!supabase) return { ok: false, error: "Database unavailable." };
-        const { data } = await supabase
+        const { data, error } = await supabase
           .from("activities")
           .select("id, title, sport_type, distance_meters, started_at")
           .eq("id", activityId)
           .eq("user_id", userId)
           .maybeSingle();
+        if (error) return { ok: false, error: error.message };
         if (!data) return { ok: false, error: "Activity not found." };
 
         const confirmationToken = signConfirmedActionToken({
@@ -697,12 +749,13 @@ export function buildCoachTools(userId: string) {
       execute: async ({ goalId }) => {
         const supabase = await createSupabaseServerClient();
         if (!supabase) return { ok: false, error: "Database unavailable." };
-        const { data } = await supabase
+        const { data, error } = await supabase
           .from("user_goals")
           .select("id, title, period, target_value, unit")
           .eq("id", goalId)
           .eq("user_id", userId)
           .maybeSingle();
+        if (error) return { ok: false, error: error.message };
         if (!data) return { ok: false, error: "Goal not found." };
 
         const confirmationToken = signConfirmedActionToken({
@@ -747,6 +800,33 @@ export function buildCoachTools(userId: string) {
         const keys = Object.keys(updates);
         if (keys.length === 0) return { ok: false, error: "No profile changes specified." };
 
+        if (maxHeartRate !== undefined || restingHeartRate !== undefined) {
+          const supabase = await createSupabaseServerClient();
+          const { data: current } = supabase
+            ? await supabase
+                .from("profiles")
+                .select("max_heart_rate, resting_heart_rate")
+                .eq("id", userId)
+                .maybeSingle()
+            : { data: null };
+          const effMax =
+            maxHeartRate ??
+            (current?.max_heart_rate !== null && current?.max_heart_rate !== undefined
+              ? Number(current.max_heart_rate)
+              : null);
+          const effRest =
+            restingHeartRate ??
+            (current?.resting_heart_rate !== null && current?.resting_heart_rate !== undefined
+              ? Number(current.resting_heart_rate)
+              : null);
+          if (effMax !== null && effRest !== null && effRest >= effMax) {
+            return {
+              ok: false,
+              error: "Resting heart rate must be lower than max heart rate.",
+            };
+          }
+        }
+
         const summary = `Update profile: ${keys.join(", ")}`;
         const confirmationToken = signConfirmedActionToken({
           kind: "update_profile",
@@ -789,10 +869,7 @@ export function buildCoachTools(userId: string) {
         const pts = accepted.map((p, i) => {
           if (i > 0 && p.segmentIndex === accepted[i - 1].segmentIndex) {
             const prev = accepted[i - 1];
-            cumDist += Math.hypot(
-              (p.lat - prev.lat) * 111_320,
-              (p.lng - prev.lng) * 111_320 * Math.cos((p.lat * Math.PI) / 180)
-            );
+            cumDist += haversineDistanceMeters(prev.lat, prev.lng, p.lat, p.lng);
           }
           return {
             distanceM: cumDist,
@@ -801,8 +878,12 @@ export function buildCoachTools(userId: string) {
           };
         });
         const segs = buildPacingSegmentsFromTrack(pts, 250);
+        const avgSpd =
+          Number.isFinite(detail.avgSpeedMps) && detail.avgSpeedMps > 0
+            ? detail.avgSpeedMps
+            : 1.4;
         const result = solveGeneticOptimalPacing(segs, {
-          baseFlatSpeedMps: Math.max(0.8, detail.avgSpeedMps || 1.4),
+          baseFlatSpeedMps: Math.max(0.8, avgSpd),
           populationSize: 120,
           generations,
           seed: 42,
@@ -884,10 +965,20 @@ export function buildCoachTools(userId: string) {
           return { found: false, error: "Activity not found." };
         }
         const integrity = scanKinematicIntegrity(detail.points, detail.sportType);
-        const speeds = detail.points
-          .filter((p) => !p.isFilteredOut && p.speedMps !== null)
-          .sort((a, b) => a.seq - b.seq)
-          .map((p) => p.speedMps as number);
+        const accepted = detail.points.filter((p) => !p.isFilteredOut).sort((a, b) => a.seq - b.seq);
+        const speeds: number[] = [];
+        for (let i = 0; i < accepted.length; i++) {
+          const p = accepted[i];
+          if (p.speedMps !== null && Number.isFinite(p.speedMps)) {
+            speeds.push(p.speedMps);
+          } else if (i > 0 && p.segmentIndex === accepted[i - 1].segmentIndex) {
+            const prev = accepted[i - 1];
+            const dt = (p.timestampMs - prev.timestampMs) / 1000;
+            if (dt > 0.2 && dt <= 60) {
+              speeds.push(haversineDistanceMeters(prev.lat, prev.lng, p.lat, p.lng) / dt);
+            }
+          }
+        }
         const lyap = computeLyapunovExponent(speeds, {
           source: "calculated_from_gps_proxy",
           sampleRateHz: 1,
@@ -983,13 +1074,19 @@ export function buildCoachTools(userId: string) {
         let targetPath = "/dashboard";
         if (action === "start_tracking") {
           targetPath = sportType ? `/track?sport=${sportType}` : "/track";
-        } else if (action === "open_pitwall" && activityId) {
+        } else if (action === "open_pitwall") {
+          if (!activityId) return { ok: false, error: "activityId is required to open Pit-Wall." };
           targetPath = `/activities/${activityId}?open=pitwall`;
-        } else if (action === "open_sdf_obsidian" && activityId) {
+        } else if (action === "open_sdf_obsidian") {
+          if (!activityId) return { ok: false, error: "activityId is required to open SDF Obsidian." };
           targetPath = `/activities/${activityId}?open=sdf`;
-        } else if (action === "open_flyover_3d" && activityId) {
+        } else if (action === "open_flyover_3d") {
+          if (!activityId) return { ok: false, error: "activityId is required to open 3D Flyover." };
           targetPath = `/activities/${activityId}?open=flyover`;
-        } else if (action === "navigate" && path && path.startsWith("/")) {
+        } else if (action === "navigate") {
+          if (!path || !isSafeRelativePath(path)) {
+            return { ok: false, error: "Invalid navigation path (must be a safe relative route)." };
+          }
           targetPath = path;
         }
         return {

@@ -11,6 +11,13 @@ export interface GaWorkerRequest {
 }
 
 self.onmessage = (event: MessageEvent<GaWorkerRequest>) => {
+  if (!event.data || !Array.isArray(event.data.segments) || !event.data.options) {
+    self.postMessage({
+      type: "error",
+      error: "Invalid genetic pacing worker request payload.",
+    });
+    return;
+  }
   const { segments, options } = event.data;
   try {
     const result = solveGeneticOptimalPacing(segments, {

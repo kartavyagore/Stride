@@ -4,6 +4,7 @@ import { NextResponse } from "next/server";
 import { checkRateLimit } from "@/lib/security/rate-limit";
 import {
   getWebAuthnRpConfig,
+  isSameOriginRequest,
   storeWebAuthnChallenge,
 } from "@/lib/security/webauthn";
 import { isRequestHttps } from "@/lib/supabase/cookie-options";
@@ -15,6 +16,10 @@ import {
 const CHALLENGE_COOKIE = "stride_webauthn_reg_challenge";
 
 export async function POST(request: Request) {
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json({ error: "Cross-origin request blocked." }, { status: 403 });
+  }
+
   const { user } = await getAuthenticatedUser();
   if (!user) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });

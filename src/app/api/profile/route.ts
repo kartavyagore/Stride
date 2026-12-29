@@ -48,11 +48,14 @@ export async function PATCH(request: Request) {
 
   // Validate restingHeartRate < maxHeartRate against both payload and stored profile
   if (d.maxHeartRate !== undefined || d.restingHeartRate !== undefined) {
-    const { data: current } = await supabase
+    const { data: current, error: curErr } = await supabase
       .from("profiles")
       .select("max_heart_rate, resting_heart_rate")
       .eq("id", user.id)
       .maybeSingle();
+    if (curErr) {
+      return NextResponse.json({ error: "Could not verify heart rate settings." }, { status: 500 });
+    }
     const effectiveMax =
       d.maxHeartRate !== undefined
         ? d.maxHeartRate
@@ -81,7 +84,10 @@ export async function PATCH(request: Request) {
     .single();
 
   if (error) {
-    return NextResponse.json({ error: error.message }, { status: 400 });
+    if (error.code === "23505") {
+      return NextResponse.json({ error: "That username is already taken." }, { status: 409 });
+    }
+    return NextResponse.json({ error: "Could not update profile." }, { status: 400 });
   }
 
   return NextResponse.json({ profile: data });

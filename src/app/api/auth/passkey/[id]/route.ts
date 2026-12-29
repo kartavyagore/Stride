@@ -1,15 +1,26 @@
 import { NextResponse } from "next/server";
+import { checkRateLimit } from "@/lib/security/rate-limit";
+import { isSameOriginRequest } from "@/lib/security/webauthn";
 import { getAuthenticatedUser } from "@/lib/supabase/server";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function DELETE(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json({ error: "Cross-origin request blocked." }, { status: 403 });
+  }
+
   const { user, supabase } = await getAuthenticatedUser();
   if (!user || !supabase) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+  }
+
+  const limit = await checkRateLimit(`passkey_del:${user.id}`, 15, 15 * 60);
+  if (!limit.allowed) {
+    return NextResponse.json({ error: "Too many requests. Please wait." }, { status: 429 });
   }
 
   const { id } = await context.params;
@@ -25,7 +36,8 @@ export async function DELETE(
     .select("id");
 
   if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    console.error("[DELETE /api/auth/passkey/[id]]", error.message);
+    return NextResponse.json({ error: "Could not remove passkey." }, { status: 500 });
   }
   if (!data || data.length === 0) {
     return NextResponse.json({ error: "Passkey not found." }, { status: 404 });

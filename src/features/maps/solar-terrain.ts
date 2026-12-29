@@ -250,7 +250,9 @@ export function buildSunLightingConfig(
   solar: SolarPosition,
   terrainExaggeration = 1.6
 ): SunLightingConfig {
-  const elev = solar.elevationDeg;
+  const elev = Number.isFinite(solar.elevationDeg) ? clamp(solar.elevationDeg, -90, 90) : 45;
+  const azim = Number.isFinite(solar.azimuthDeg) ? normalizeDeg360(solar.azimuthDeg) : 180;
+  const safeExag = Number.isFinite(terrainExaggeration) ? clamp(terrainExaggeration, 0, 4) : 1.6;
   // MapLibre light polar angle: 0° = directly overhead, 90° = horizon.
   // Keep moonlight slightly above horizon at night so 3D buildings/ridges keep readable contours.
   const polarDeg =
@@ -258,7 +260,7 @@ export function buildSunLightingConfig(
       ? clamp(90 - elev, 8, 86)
       : clamp(68 - Math.abs(elev) * 0.2, 42, 68);
   const lightAzimuth =
-    elev >= 0 ? solar.azimuthDeg : normalizeDeg360(solar.azimuthDeg + 180);
+    elev >= 0 ? azim : normalizeDeg360(azim + 180);
 
   let skyColor: string;
   let horizonColor: string;
@@ -348,7 +350,7 @@ export function buildSunLightingConfig(
       "hillshade-highlight-color": highlightColor,
       "hillshade-accent-color": accentColor,
     },
-    terrainExaggeration: clamp(terrainExaggeration, 0, 4),
+    terrainExaggeration: safeExag,
     label,
   };
 }

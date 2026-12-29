@@ -151,8 +151,9 @@ export function Flyover3DModal({
       const parsed = Date.parse(startedAt);
       if (Number.isFinite(parsed)) return parsed;
     }
+    const firstAcceptedTs = points.find((p) => !p.isFilteredOut && Number.isFinite(p.timestampMs))?.timestampMs;
     const firstPtTs = points.find((p) => Number.isFinite(p.timestampMs))?.timestampMs;
-    return firstPtTs ?? Date.now();
+    return firstAcceptedTs ?? firstPtTs ?? Date.now();
   }, [startedAt, points]);
 
   // Exact astronomical solar position at either real workout time (synced to replay progress)
@@ -221,7 +222,7 @@ export function Flyover3DModal({
     document.body.style.overflow = "hidden";
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        cancelRecordingRef.current = true;
+        stopRecorderCleanly(true);
         onClose();
       }
     };
@@ -230,7 +231,7 @@ export function Flyover3DModal({
       document.body.style.overflow = prevOverflow;
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [open, onClose]);
+  }, [open, onClose, stopRecorderCleanly]);
 
   // Initialize tilted 3D MapLibre scene
   React.useEffect(() => {
@@ -306,7 +307,7 @@ export function Flyover3DModal({
             if (!map.getSource(TERRARIUM_DEM_SOURCE_ID)) {
               map.addSource(TERRARIUM_DEM_SOURCE_ID, TERRARIUM_DEM_SOURCE_SPEC);
             }
-            const styleLayers = map.getStyle().layers || [];
+            const styleLayers = map.getStyle()?.layers || [];
             const firstSymbolLayerId = styleLayers.find((l) => l.type === "symbol")?.id;
             if (!map.getLayer(TERRARIUM_HILLSHADE_LAYER_ID)) {
               map.addLayer(

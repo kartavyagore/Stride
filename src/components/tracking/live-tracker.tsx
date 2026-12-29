@@ -98,6 +98,7 @@ export function LiveTracker({
   maxHeartRate = 190,
   guideRouteId,
   ghostActivityId,
+  initialSport,
 }: {
   unit?: UnitSystem;
   defaultVisibility?: VisibilityLevel;
@@ -105,9 +106,18 @@ export function LiveTracker({
   maxHeartRate?: number;
   guideRouteId?: string;
   ghostActivityId?: string;
+  initialSport?: SportType;
 }) {
   const router = useRouter();
   const store = useTrackingStore();
+
+  // Apply ?sport= query param cleanly on mount only while idle (never mid-workout)
+  React.useEffect(() => {
+    if (!initialSport) return;
+    if (useTrackingStore.getState().status === "idle") {
+      useTrackingStore.getState().setSportType(initialSport);
+    }
+  }, [initialSport]);
 
   const watchIdRef = React.useRef<number | null>(null);
   const nativeWatcherIdRef = React.useRef<string | null>(null);

@@ -164,10 +164,12 @@ export function buildKdePointCloud(
       }
     }
 
-    // Final vertex of route
+    // Final vertex of route (guard against NaN/Inf)
     if (packed.length / KDE_FLOATS_PER_POINT < maxPoints) {
       const [lngLast, latLast] = coords[coords.length - 1];
-      packed.push(lngToMercX(lngLast), latToMercY(latLast), avgSpd, 0.85, 1, paceCode);
+      if (Number.isFinite(lngLast) && Number.isFinite(latLast)) {
+        packed.push(lngToMercX(lngLast), latToMercY(latLast), avgSpd, 0.85, 1, paceCode);
+      }
     }
   }
 
@@ -261,7 +263,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (r2 > radF * radF) { continue; }
       let gVal = exp(-r2 * invTwoSigma2) * effectiveWeight;
       // Fixed-point quantization (× 1024) enables lock-free atomic float accumulation
-      let inc = u32(clamp(gVal * 1024.0, 0.0, 65535.0));
+      // Capped at 16384 to allow >260k overlapping samples per cell before u32 wrap
+      let inc = u32(clamp(gVal * 1024.0, 0.0, 16384.0));
       if (inc > 0u) {
         atomicAdd(&density[rowOffset + u32(x)], inc);
       }
@@ -556,7 +559,11 @@ export class GpuKdeHeatmapEngine {
 
   // WebGPU state
   private gpuDevice: GpuLikeDevice | null = null;
-  private gpuContext: { configure(cfg: unknown): void; getCurrentTexture(): { createView(): unknown } } | null = null;
+  private gpuContext: {
+    configure(cfg: unknown): void;
+    unconfigure?(): void;
+    getCurrentTexture(): { createView(): unknown };
+  } | null = null;
   private gpuClearPipe: { getBindGroupLayout(i: number): unknown } | null = null;
   private gpuSplatPipe: { getBindGroupLayout(i: number): unknown } | null = null;
   private gpuRenderPipe: { getBindGroupLayout(i: number): unknown } | null = null;
@@ -620,8 +627,12 @@ export class GpuKdeHeatmapEngine {
       });
       if (gl) {
         const engine = new GpuKdeHeatmapEngine(canvas, "webgl2");
-        engine.initWebGl2(gl);
-        return engine;
+        try {
+          engine.initWebGl2(gl);
+          return engine;
+        } catch {
+          engine.dispose();
+        }
       }
     } catch {
       // Fall through cleanly to Canvas 2D
@@ -938,6 +949,18 @@ export class GpuKdeHeatmapEngine {
     this.glFbo = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.glFbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.glFboTex, 0);
+
+    // Some mobile Adreno/Mali drivers expose EXT_color_buffer_float yet fail RGBA16F completeness
+    if (
+      this.glUseFloatFbo &&
+      gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE
+    ) {
+      this.glUseFloatFbo = false;
+      gl.bindTexture(gl.TEXTURE_2D, this.glFboTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gridW, gridH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.glFboTex, 0);
+    }
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.glFboW = gridW;
     this.glFboH = gridH;
@@ -1059,6 +1082,11 @@ export class GpuKdeHeatmapEngine {
       this.gpuClearUni?.destroy();
       this.gpuSplatUni?.destroy();
       this.gpuRenderUni?.destroy();
+      try {
+        this.gpuContext?.unconfigure?.();
+      } catch {
+        // ignore unconfigure errors on teardown
+      }
       this.gpuDevice?.destroy?.();
       this.gpuDevice = null;
       this.gpuContext = null;

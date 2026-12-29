@@ -30,6 +30,52 @@ export interface WebAuthnRpConfig {
 }
 
 /**
+ * Extracts client IP safely, preferring platform-managed headers before
+ * the rightmost reverse-proxy-appended entry of `x-forwarded-for`.
+ */
+export function getTrustedClientIp(request: Request): string {
+  const vercelIp = request.headers.get("x-vercel-forwarded-for");
+  if (vercelIp) {
+    return vercelIp.split(",")[0]?.trim() || "unknown";
+  }
+  const realIp = request.headers.get("x-real-ip")?.trim();
+  if (realIp) {
+    return realIp;
+  }
+  const fwd = request.headers.get("x-forwarded-for");
+  if (fwd) {
+    const parts = fwd.split(",").map((p) => p.trim()).filter(Boolean);
+    return parts[parts.length - 1] || "unknown";
+  }
+  return "unknown";
+}
+
+/**
+ * Defense-in-depth same-origin check for state-changing auth/account routes.
+ */
+export function isSameOriginRequest(request: Request): boolean {
+  const secFetchSite = request.headers.get("sec-fetch-site");
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false;
+  }
+
+  const origin = request.headers.get("origin");
+  if (origin) {
+    try {
+      const requestOrigin = new URL(request.url).origin;
+      if (origin !== requestOrigin) {
+        const expected = getWebAuthnRpConfig(request).origin;
+        if (origin !== expected) return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
  * Resolves WebAuthn RP ID and expected origin against an explicit allowlist
  * (canonical `NEXT_PUBLIC_APP_URL`, Vercel URL, and local dev hosts) so crafted
  * Host headers can never spoof attestation or assertion origins.
@@ -56,12 +102,19 @@ export function getWebAuthnRpConfig(request: Request): WebAuthnRpConfig {
   const reqUrl = new URL(request.url);
   const reqProto = isRequestHttps(request) ? "https" : "http";
   const reqHost = (request.headers.get("host") || reqUrl.host).trim().toLowerCase();
-  const reqOrigin = `${reqProto}://${reqHost}`;
-  const reqHostname = reqHost.split(":")[0];
 
-  const isLocalHost = reqHostname === "localhost" || reqHostname === "127.0.0.1";
-  const chosenOrigin =
-    isLocalHost || allowedOrigins.has(reqOrigin) ? reqOrigin : getAppUrl();
+  let chosenOrigin = getAppUrl();
+  try {
+    const candidateUrl = new URL(`${reqProto}://${reqHost}`);
+    const reqHostname = candidateUrl.hostname;
+    const isLocalHost =
+      reqHostname === "localhost" || reqHostname === "127.0.0.1" || reqHostname === "::1" || reqHostname === "[::1]";
+    if (isLocalHost || allowedOrigins.has(candidateUrl.origin)) {
+      chosenOrigin = candidateUrl.origin;
+    }
+  } catch {
+    chosenOrigin = getAppUrl();
+  }
 
   const chosenUrl = new URL(chosenOrigin);
   return {
@@ -80,7 +133,8 @@ export async function storeWebAuthnChallenge(
     void admin
       .from("webauthn_challenges")
       .delete()
-      .lt("expires_at", new Date().toISOString());
+      .lt("expires_at", new Date().toISOString())
+      .then(() => {}, () => {});
   }
 
   const { error } = await admin.from("webauthn_challenges").insert({
@@ -137,22 +191,39 @@ export async function mintOwnerSessionCookies(
   request: NextRequest,
   admin: SupabaseClient,
   ownerEmail: string
-): Promise<{ cookies: PendingCookie[] } | { error: string; status: number }> {
-  // Verify user already exists so generateLink(type: "magiclink") never auto-creates stray users
-  const { data: userList, error: listError } = await admin.auth.admin.listUsers({
-    page: 1,
-    perPage: 1000,
-  });
-  if (!listError && userList?.users) {
-    const match = userList.users.find(
-      (u) => u.email?.toLowerCase() === ownerEmail.toLowerCase()
-    );
-    if (!match && userList.users.length < 1000) {
+): Promise<{ cookies: PendingCookie[]; userId: string } | { error: string; status: number }> {
+  // Verify user already exists so generateLink(type: "magiclink") never auto-creates stray users.
+  // Fail closed if listUsers errors rather than proceeding blindly.
+  const targetEmail = ownerEmail.toLowerCase();
+  let matchedUserId: string | null = null;
+  for (let page = 1; page <= 5; page += 1) {
+    const { data: userList, error: listError } = await admin.auth.admin.listUsers({
+      page,
+      perPage: 1000,
+    });
+    if (listError || !userList?.users) {
       return {
-        error: "Unable to sign in. Check server authentication configuration.",
-        status: 500,
+        error: "Unable to verify account status. Please try again.",
+        status: 503,
       };
     }
+    const match = userList.users.find(
+      (u) => u.email?.toLowerCase() === targetEmail
+    );
+    if (match) {
+      matchedUserId = match.id;
+      break;
+    }
+    if (userList.users.length < 1000) {
+      break;
+    }
+  }
+
+  if (!matchedUserId) {
+    return {
+      error: "Unable to sign in. Check server authentication configuration.",
+      status: 500,
+    };
   }
 
   const { data: linkData, error: linkError } = await admin.auth.admin.generateLink({
@@ -198,7 +269,7 @@ export async function mintOwnerSessionCookies(
     };
   }
 
-  return { cookies: pendingCookies };
+  return { cookies: pendingCookies, userId: linkData?.user?.id || matchedUserId };
 }
 
 /**

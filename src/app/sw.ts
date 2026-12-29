@@ -22,7 +22,10 @@ const serwist = new Serwist({
       matcher: ({ url }) =>
         url.pathname.startsWith("/api/ai/") ||
         url.pathname.startsWith("/api/auth/") ||
-        url.pathname.startsWith("/api/activities/sync"),
+        url.pathname.startsWith("/api/account/") ||
+        url.pathname.startsWith("/api/beacon/") ||
+        url.pathname.startsWith("/api/activities/sync") ||
+        url.pathname.startsWith("/api/activities/finalize"),
       handler: new NetworkOnly(),
     },
     ...defaultCache,

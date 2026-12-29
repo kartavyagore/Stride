@@ -1,10 +1,12 @@
 import { verifyRegistrationResponse } from "@simplewebauthn/server";
 import type { RegistrationResponseJSON } from "@simplewebauthn/server";
 import { NextResponse, type NextRequest } from "next/server";
+import { checkRateLimit } from "@/lib/security/rate-limit";
 import { deriveDeviceLabel } from "@/lib/security/trusted-device";
 import {
   consumeWebAuthnChallenge,
   getWebAuthnRpConfig,
+  isSameOriginRequest,
 } from "@/lib/security/webauthn";
 import { isRequestHttps } from "@/lib/supabase/cookie-options";
 import {
@@ -14,10 +16,33 @@ import {
 
 const CHALLENGE_COOKIE = "stride_webauthn_reg_challenge";
 
+function clearChallengeCookie(res: NextResponse, request: NextRequest) {
+  res.cookies.set(CHALLENGE_COOKIE, "", {
+    path: "/",
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isRequestHttps(request),
+    maxAge: 0,
+    expires: new Date(0),
+  });
+}
+
 export async function POST(request: NextRequest) {
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json({ error: "Cross-origin request blocked." }, { status: 403 });
+  }
+
   const { user } = await getAuthenticatedUser();
   if (!user) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+  }
+
+  const limit = await checkRateLimit(`webauthn_reg_ver:${user.id}`, 15, 15 * 60);
+  if (!limit.allowed) {
+    return NextResponse.json(
+      { error: "Too many passkey setup attempts. Please wait a bit." },
+      { status: 429 }
+    );
   }
 
   const admin = createSupabaseAdminClient();
@@ -38,7 +63,7 @@ export async function POST(request: NextRequest) {
 
   const body = (await request.json().catch(() => null)) as {
     response?: RegistrationResponseJSON;
-    label?: string;
+    label?: unknown;
   } | null;
 
   if (!body?.response || typeof body.response !== "object") {
@@ -52,10 +77,12 @@ export async function POST(request: NextRequest) {
   });
 
   if (!consumed) {
-    return NextResponse.json(
+    const res = NextResponse.json(
       { error: "Passkey challenge expired or already used. Please try again." },
       { status: 400 }
     );
+    clearChallengeCookie(res, request);
+    return res;
   }
 
   const { rpID, origin } = getWebAuthnRpConfig(request);
@@ -69,29 +96,26 @@ export async function POST(request: NextRequest) {
       requireUserVerification: true,
     });
   } catch (err) {
+    console.error("[passkey/register/verify] verification error:", err);
     const res = NextResponse.json(
-      { error: err instanceof Error ? err.message : "Passkey verification failed." },
+      { error: "Passkey verification failed. Please try again." },
       { status: 400 }
     );
-    res.cookies.set(CHALLENGE_COOKIE, "", {
-      path: "/",
-      httpOnly: true,
-      sameSite: "lax",
-      secure: isRequestHttps(request),
-      maxAge: 0,
-      expires: new Date(0),
-    });
+    clearChallengeCookie(res, request);
     return res;
   }
 
   if (!verification.verified || !verification.registrationInfo) {
-    return NextResponse.json({ error: "Passkey could not be verified." }, { status: 400 });
+    const res = NextResponse.json({ error: "Passkey could not be verified." }, { status: 400 });
+    clearChallengeCookie(res, request);
+    return res;
   }
 
   const { credential, credentialDeviceType, credentialBackedUp } =
     verification.registrationInfo;
+  const rawLabel = typeof body.label === "string" ? body.label.trim() : "";
   const label = (
-    (body.label ?? "").trim() || deriveDeviceLabel(request.headers.get("user-agent"))
+    rawLabel || deriveDeviceLabel(request.headers.get("user-agent"))
   ).slice(0, 80);
 
   const { data: saved, error: insertError } = await admin
@@ -110,10 +134,13 @@ export async function POST(request: NextRequest) {
     .single();
 
   if (insertError || !saved) {
-    return NextResponse.json(
-      { error: insertError?.message || "Could not save passkey." },
+    console.error("[passkey/register/verify] insert error:", insertError?.message);
+    const res = NextResponse.json(
+      { error: "Could not save passkey." },
       { status: 500 }
     );
+    clearChallengeCookie(res, request);
+    return res;
   }
 
   const res = NextResponse.json({
@@ -127,13 +154,6 @@ export async function POST(request: NextRequest) {
       lastUsedAt: saved.last_used_at ? String(saved.last_used_at) : null,
     },
   });
-  res.cookies.set(CHALLENGE_COOKIE, "", {
-    path: "/",
-    httpOnly: true,
-    sameSite: "lax",
-    secure: isRequestHttps(request),
-    maxAge: 0,
-    expires: new Date(0),
-  });
+  clearChallengeCookie(res, request);
   return res;
 }

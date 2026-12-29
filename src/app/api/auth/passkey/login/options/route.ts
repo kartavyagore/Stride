@@ -3,7 +3,9 @@ import type { AuthenticatorTransport } from "@simplewebauthn/server";
 import { NextResponse, type NextRequest } from "next/server";
 import { checkRateLimit } from "@/lib/security/rate-limit";
 import {
+  getTrustedClientIp,
   getWebAuthnRpConfig,
+  isSameOriginRequest,
   storeWebAuthnChallenge,
 } from "@/lib/security/webauthn";
 import { isRequestHttps } from "@/lib/supabase/cookie-options";
@@ -11,21 +13,12 @@ import { createSupabaseAdminClient } from "@/lib/supabase/server";
 
 const CHALLENGE_COOKIE = "stride_webauthn_auth_challenge";
 
-function getClientIp(request: NextRequest): string {
-  const vercelIp = request.headers.get("x-vercel-forwarded-for");
-  if (vercelIp) return vercelIp.split(",")[0]?.trim() || "unknown";
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
-  const fwd = request.headers.get("x-forwarded-for");
-  if (fwd) {
-    const parts = fwd.split(",").map((p) => p.trim()).filter(Boolean);
-    return parts[parts.length - 1] || "unknown";
-  }
-  return "unknown";
-}
-
 export async function POST(request: NextRequest) {
-  const ip = getClientIp(request);
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json({ error: "Cross-origin request blocked." }, { status: 403 });
+  }
+
+  const ip = getTrustedClientIp(request);
   const limit = await checkRateLimit(`webauthn_auth_opt:${ip}`, 20, 15 * 60);
   if (!limit.allowed) {
     return NextResponse.json(

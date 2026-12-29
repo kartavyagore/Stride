@@ -54,6 +54,19 @@ export function ActivityTelemetryLab({
   const [zkProof, setZkProof] = React.useState<ZkWorkoutProof | null>(null);
   const [zkStatus, setZkStatus] = React.useState<string | null>(null);
   const [zkBusy, setZkBusy] = React.useState(false);
+  const workerRef = React.useRef<Worker | null>(null);
+  const mountedRef = React.useRef(true);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (workerRef.current) {
+        workerRef.current.terminate();
+        workerRef.current = null;
+      }
+    };
+  }, []);
 
   const accepted = React.useMemo(
     () => activity.points.filter((p) => !p.isFilteredOut).sort((a, b) => a.seq - b.seq),
@@ -78,12 +91,12 @@ export function ActivityTelemetryLab({
               (p.lng - prev.lng) * 111_320 * Math.cos((p.lat * Math.PI) / 180)
             )
           : 0;
-      const spd = p.speedMps !== null ? p.speedMps : dist / dt;
+      const spd = p.speedMps !== null && Number.isFinite(p.speedMps) ? Math.max(0, p.speedMps) : dist / dt;
       const grade =
         prev && p.altitudeM !== null && prev.altitudeM !== null && dist > 4
           ? ((p.altitudeM - prev.altitudeM) / dist) * 100
           : 0;
-      return { elapsedSec: (p.timestampMs - t0) / 1000, speedMps: spd, gradePct: grade };
+      return { elapsedSec: Math.max(0, (p.timestampMs - t0) / 1000), speedMps: spd, gradePct: grade };
     });
     const crit =
       activity.sportType === "cycling"
@@ -91,8 +104,9 @@ export function ActivityTelemetryLab({
         : activity.sportType === "running"
           ? 2.85
           : 1.45;
+    const avgSpd = Number.isFinite(activity.avgSpeedMps) ? activity.avgSpeedMps : 0;
     return simulateBonkOde(rows, {
-      criticalSpeedMps: Math.max(crit, activity.avgSpeedMps * 0.96),
+      criticalSpeedMps: Math.max(crit, avgSpd * 0.96),
       maxOutputSamples: 100,
     });
   }, [accepted, activity.sportType, activity.avgSpeedMps]);
@@ -130,30 +144,47 @@ export function ActivityTelemetryLab({
       };
     });
     const segments = buildPacingSegmentsFromTrack(pts, 250);
+    if (segments.length === 0) {
+      toast.error("Route distance is too short to build pacing segments.");
+      setGaRunning(false);
+      return;
+    }
+    const baseSpeed =
+      Number.isFinite(activity.avgSpeedMps) && activity.avgSpeedMps > 0
+        ? activity.avgSpeedMps
+        : 1.4;
     const options = {
-      baseFlatSpeedMps: Math.max(0.8, activity.avgSpeedMps || 1.4),
+      baseFlatSpeedMps: Math.max(0.8, baseSpeed),
       populationSize: 180,
       generations: 60,
       seed: 1337,
     };
 
+    if (workerRef.current) {
+      workerRef.current.terminate();
+      workerRef.current = null;
+    }
+
     try {
       const worker = new Worker(
         new URL("@/features/science/genetic-pacing.worker.ts", import.meta.url)
       );
+      workerRef.current = worker;
       worker.onmessage = (e) => {
+        worker.terminate();
+        if (workerRef.current === worker) workerRef.current = null;
+        if (!mountedRef.current) return;
         if (e.data?.type === "done") {
           setGaResult(e.data.result);
-          setGaRunning(false);
-          worker.terminate();
         } else if (e.data?.type === "error") {
           toast.error(e.data.error || "GA solver failed.");
-          setGaRunning(false);
-          worker.terminate();
         }
+        setGaRunning(false);
       };
       worker.onerror = () => {
         worker.terminate();
+        if (workerRef.current === worker) workerRef.current = null;
+        if (!mountedRef.current) return;
         // Safe synchronous fallback if worker blocked by browser policy
         setGaResult(solveGeneticOptimalPacing(segments, options));
         setGaRunning(false);
@@ -186,7 +217,8 @@ export function ActivityTelemetryLab({
             prev && p.altitudeM !== null && prev.altitudeM !== null
               ? p.altitudeM - prev.altitudeM
               : 0,
-          speedMps: p.speedMps ?? 0,
+          speedMps:
+            p.speedMps !== null && Number.isFinite(p.speedMps) ? Math.max(0, p.speedMps) : 0,
         };
       });
       const proof = await generateZkWorkoutProof({
@@ -215,8 +247,16 @@ export function ActivityTelemetryLab({
 
   const handleCopyProof = async () => {
     if (!zkProof) return;
-    await navigator.clipboard.writeText(JSON.stringify(zkProof, null, 2));
-    toast.success("ZK proof JSON copied to clipboard (zero GPS coordinates inside).");
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+      toast.error("Clipboard copy isn't supported in this browser.");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(zkProof, null, 2));
+      toast.success("ZK proof JSON copied to clipboard (zero GPS coordinates inside).");
+    } catch {
+      toast.error("Could not copy proof JSON — check clipboard permissions.");
+    }
   };
 
   return (
@@ -340,7 +380,7 @@ export function ActivityTelemetryLab({
                         {sp.gradePct}%)
                       </span>
                       <span className="font-mono text-white">
-                        {formatPace(sp.optimalPaceSecPerKm, unit)}
+                        {formatPace(sp.optimalPaceSecPerKm, unit)}/{unit}
                       </span>
                     </div>
                   ))}

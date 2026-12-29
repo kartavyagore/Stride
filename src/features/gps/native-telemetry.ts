@@ -72,7 +72,12 @@ export async function subscribeNativeGnss(
     return async () => {};
   }
   const handle = await StrideTelemetry.addListener("gnssEpoch", onEpoch);
-  await StrideTelemetry.startGnssMonitor();
+  try {
+    await StrideTelemetry.startGnssMonitor();
+  } catch (err) {
+    await handle.remove().catch(() => {});
+    throw err;
+  }
   return async () => {
     try {
       await StrideTelemetry.stopGnssMonitor();
@@ -100,7 +105,12 @@ export async function subscribeNativeImu(
   }
   const safeRate = Math.max(10, Math.min(50, Math.round(rateHz)));
   const handle = await StrideTelemetry.addListener("imuSample", onSample);
-  await StrideTelemetry.startImuStream({ rateHz: safeRate });
+  try {
+    await StrideTelemetry.startImuStream({ rateHz: safeRate });
+  } catch (err) {
+    await handle.remove().catch(() => {});
+    throw err;
+  }
   return async () => {
     try {
       await StrideTelemetry.stopImuStream();
