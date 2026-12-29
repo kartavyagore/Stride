@@ -130,28 +130,30 @@ export function ActivityList({
           />
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {(["all", "running", "walking", "hiking", "cycling"] as const).map((sp) => (
-            <button
-              key={sp}
-              type="button"
-              onClick={() => setSportFilter(sp)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-semibold capitalize transition-colors ${
-                sportFilter === sp
-                  ? "bg-primary text-white"
-                  : "border border-border bg-card text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              {sp === "all" ? "All" : sportLabel(sp)}
-            </button>
-          ))}
+        <div className="flex items-center gap-2">
+          <div className="no-scrollbar flex flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
+            {(["all", "running", "walking", "hiking", "cycling"] as const).map((sp) => (
+              <button
+                key={sp}
+                type="button"
+                onClick={() => setSportFilter(sp)}
+                className={`native-press min-h-[38px] shrink-0 rounded-xl px-3.5 text-xs font-semibold capitalize sm:min-h-[34px] ${
+                  sportFilter === sp
+                    ? "bg-primary text-white shadow-md shadow-primary/25"
+                    : "border border-border bg-card text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {sp === "all" ? "All" : sportLabel(sp)}
+              </button>
+            ))}
+          </div>
 
-          <div className="ml-auto flex rounded-lg border border-border bg-card p-0.5">
+          <div className="flex shrink-0 rounded-xl border border-border bg-card p-0.5">
             <button
               type="button"
               onClick={() => setView("list")}
               aria-label="List view"
-              className={`rounded-md p-1.5 ${view === "list" ? "bg-muted text-white" : "text-muted-foreground"}`}
+              className={`flex h-9 w-9 items-center justify-center rounded-lg sm:h-8 sm:w-8 ${view === "list" ? "bg-muted text-white" : "text-muted-foreground"}`}
             >
               <List className="h-4 w-4" />
             </button>
@@ -159,7 +161,7 @@ export function ActivityList({
               type="button"
               onClick={() => setView("calendar")}
               aria-label="Calendar view"
-              className={`rounded-md p-1.5 ${view === "calendar" ? "bg-muted text-white" : "text-muted-foreground"}`}
+              className={`flex h-9 w-9 items-center justify-center rounded-lg sm:h-8 sm:w-8 ${view === "calendar" ? "bg-muted text-white" : "text-muted-foreground"}`}
             >
               <CalendarIcon className="h-4 w-4" />
             </button>
@@ -191,21 +193,28 @@ export function ActivityList({
           </CardContent>
         </Card>
       ) : view === "list" ? (
-        <div className="space-y-3">
-          {filtered.map((act) => (
+        <div className="space-y-2.5 sm:space-y-3">
+          {filtered.map((act) => {
+            const color = sportColor(act.sportType);
+            return (
             <Card
               key={act.id}
-              className="border-border transition-colors hover:border-primary/40 hover:bg-card-elevated"
+              className="native-press relative overflow-hidden border-border hover:border-primary/45 hover:bg-card-elevated"
             >
-              <CardContent className="flex items-center gap-3 p-4">
+              <span
+                className="absolute inset-y-0 left-0 w-1"
+                style={{ backgroundColor: color }}
+                aria-hidden="true"
+              />
+              <CardContent className="flex items-center gap-2.5 p-3 pl-4 sm:gap-3 sm:p-4 sm:pl-5">
                 <Link
                   href={`/activities/${act.id}`}
-                  className="flex min-w-0 flex-1 items-center gap-4"
+                  className="flex min-w-0 flex-1 items-center gap-3 sm:gap-4"
                 >
                   <RouteThumbnail
                     polyline={act.summaryPolyline}
-                    color={sportColor(act.sportType)}
-                    className="hidden h-16 w-28 shrink-0 sm:block"
+                    color={color}
+                    className="h-14 w-[70px] shrink-0 rounded-lg sm:h-16 sm:w-28"
                   />
                   <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
@@ -284,7 +293,8 @@ export function ActivityList({
                 </Button>
               </CardContent>
             </Card>
-          ))}
+            );
+          })}
         </div>
       ) : (
         <Card>

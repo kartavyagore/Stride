@@ -4,7 +4,7 @@ import * as React from "react";
 import { useRouter } from "next/navigation";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
-import { Command, Loader2, Rocket, Send, Sparkles, X } from "lucide-react";
+import { Command, Loader2, Rocket, Send, X } from "lucide-react";
 import { CoachMarkdown, CoachToolCard } from "@/components/ai/coach-tool-cards";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -37,7 +37,7 @@ export function MissionControlPalette() {
   });
   const isBusy = status === "submitted" || status === "streaming";
 
-  // Global Cmd+K / Ctrl+K shortcut
+  // Global Cmd+K / Ctrl+K shortcut & header trigger event (no floating mobile obstruction!)
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -47,8 +47,13 @@ export function MissionControlPalette() {
         setOpen(false);
       }
     };
+    const onCustomOpen = () => setOpen(true);
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("stride:open-mission-ai", onCustomOpen);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("stride:open-mission-ai", onCustomOpen);
+    };
   }, [open]);
 
   // Execute fresh `dispatchUiAction` directives automatically
@@ -81,20 +86,7 @@ export function MissionControlPalette() {
 
   return (
     <>
-      {/* Subtle Desktop Shortcut Pill & Mobile Floating Orb */}
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        aria-label="Open Mission Control AI Agent (Ctrl+K)"
-        className="fixed bottom-24 right-4 z-40 flex h-11 items-center gap-2 rounded-full border border-primary/45 bg-surface/95 px-3.5 text-xs font-semibold text-white shadow-xl shadow-primary/20 backdrop-blur-md transition-transform hover:scale-105 active:scale-95 lg:bottom-6 lg:right-6"
-      >
-        <Sparkles className="h-4 w-4 text-primary" />
-        <span className="hidden sm:inline">Mission AI</span>
-        <kbd className="hidden rounded border border-border bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground lg:inline">
-          ⌘K
-        </kbd>
-      </button>
-
+      {/* Triggered via AppShell top bar (mobile + laptop) or Cmd+K / Ctrl+K so zero floating orb overlaps cards */}
       {open && (
         <div
           className="fixed inset-0 z-50 flex items-start justify-center bg-black/75 p-4 pt-14 backdrop-blur-sm sm:pt-24"
